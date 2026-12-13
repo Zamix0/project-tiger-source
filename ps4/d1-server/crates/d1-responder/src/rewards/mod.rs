@@ -54,10 +54,19 @@ pub fn seed_from_env(now: u64) -> u64 {
         .unwrap_or(now ^ 0x9E37_79B9_7F4A_7C15)
 }
 
+/// `D1_MISSION1_SHIP_GRANT=1` awards Arcadia Class Jumpship once per character on A Guardian Rises
+/// (`0x6e0dae89`) completion. Default off: the exact retail grant point (mission completion vs
+/// Shipwright onboarding) is still open in `notes/guardian-rises-acceptance.md`, and
+/// `tools/ps4_setup/d1-agr-postgame-watch.ps1` already pushes an Arcadia in the `mission1` route.
+pub fn mission1_ship_grant_enabled() -> bool {
+    std::env::var("D1_MISSION1_SHIP_GRANT").is_ok_and(|v| v == "1")
+}
+
 /// The knobs this module reads, in the responder's `KNOBS` format.
 pub const KNOBS: &[(&str, &str, &str)] = &[
     ("D1_REWARDS", "0", "1 = stream M's reward and growth services answer grant_activity_rewards (placeholders labelled; see notes/ps4-56578-rewards-and-growth-2026-11-05.md)"),
     ("D1_REWARDS_SEED", "<time>", "fixed seed for every reward roll (decimal or 0x hex), so a grant can be replayed"),
+    ("D1_MISSION1_SHIP_GRANT", "0", "1 = award Arcadia Class Jumpship (2390487995) once per character on A Guardian Rises (0x6e0dae89) completion; skips if already owned or if an existing store item cannot be decoded. Off by default (grant timing open in notes/guardian-rises-acceptance.md; d1-agr-postgame-watch.ps1 pushes its own Arcadia)"),
 ];
 
 /// How a rule is known.

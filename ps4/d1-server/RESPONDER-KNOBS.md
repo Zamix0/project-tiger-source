@@ -160,5 +160,6 @@ cargo run --manifest-path ps4/d1-server/Cargo.toml --bin d1-responder -- --knobs
 | `D1_ACTIVITY_REWARDS` | `<repo table>` | override ps4/fixtures/56578/progression/activity-rewards.tsv (what completing an activity gives) |
 | `D1_REWARDS` | `0` | 1 = stream M's reward and growth services answer grant_activity_rewards (placeholders labelled; see notes/ps4-56578-rewards-and-growth-2026-11-05.md) |
 | `D1_REWARDS_SEED` | `<time>` | fixed seed for every reward roll (decimal or 0x hex), so a grant can be replayed |
+| `D1_MISSION1_SHIP_GRANT` | `0` | 1 = award Arcadia Class Jumpship (2390487995) once per character on A Guardian Rises (0x6e0dae89) completion; skips if already owned or if an existing store item cannot be decoded. Off by default (grant timing open in notes/guardian-rises-acceptance.md; d1-agr-postgame-watch.ps1 pushes its own Arcadia) |
 
 Per-message escape hatches `D1_INV_BODY_<id>` are open-ended and reported at startup when set.
