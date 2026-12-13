@@ -152,7 +152,14 @@ pub fn change_step(s: &mut Snapshot, item: u64, node: i8) -> Result<String, Refu
     if e[at] > 0 {
         return Err(Refusal::new(Status::NotAvailable, format!("node {} is already selected", n.index)));
     }
-    let Some(byte) = kept.remove(&n.index.to_string()).and_then(|v| v.as_u64()) else {
+    let xp = el::u32_at(&e, el::XP);
+    let byte = if let Some(b) = kept.remove(&n.index.to_string()).and_then(|v| v.as_u64()) {
+        b
+    } else if xp > 0 && grid_state(&e, t.grid).level().unwrap_or(0) >= n.grid_level {
+        // Pre-leveled items (e.g. fixture/granted gear) only carry one active node per exclusive
+        // set in the element bytes and have no prior 801 history in `investment.grid.<item>`.
+        1
+    } else {
         return Err(Refusal::new(Status::NotAvailable, format!("node {} was never activated (801 first)", n.index)));
     };
     for &x in &n.exclusive_with {
@@ -259,6 +266,40 @@ mod tests {
         // And back to a.
         change_step(&mut s, 0x401, a as i8).unwrap();
         assert_eq!(s.elements[&0x401][el::NODE_STATES + a as usize], 1);
+    }
+
+    #[test]
+    fn an_802_accepts_pre_leveled_exclusive_node_and_refuses_when_underleveled() {
+        let Some((content, g, _, (a, b))) = weapon() else { panic!("no weapon") };
+        let mut s = funded(content, 0x401);
+        activate(&mut s, 0x401, a as i8).unwrap();
+
+        // With 0 XP and no prior activation record in `investment.grid.<item>`, 802 refuses b.
+        assert_eq!(change_step(&mut s, 0x401, b as i8).unwrap_err().status, Status::NotAvailable);
+
+        // Give the item XP without any `investment.grid.<item>` attribute (as a pre-leveled grant).
+        let glimmer = s.quantity(869);
+        s.elements.get_mut(&0x401).unwrap()[el::XP..el::XP + 4].copy_from_slice(&100_000u32.to_le_bytes());
+        s.log.clear();
+
+        change_step(&mut s, 0x401, b as i8).unwrap();
+        assert_eq!(s.quantity(869), glimmer, "802 is free");
+        let e = &s.elements[&0x401];
+        assert_eq!((e[el::NODE_STATES + b as usize], e[el::NODE_STATES + a as usize]), (1, 0));
+        assert_eq!(s.log, vec![super::super::snapshot::Touch::Item(0x401)], "the item only");
+        assert_eq!(
+            s.attribute(&grid_attr(0x401)).and_then(|v| v.get(a.to_string())).and_then(Value::as_u64),
+            Some(1),
+            "switched-off peer a is recorded in investment.grid.<item>"
+        );
+
+        // A node whose grid_level exceeds the item's XP-derived level is still refused even when xp > 0.
+        if let Some(high) = g.nodes.iter().find(|n| n.grid_level > 0 && (n.index as usize) < el::NODE_STATE_COUNT) {
+            let mut low = funded(content, 0x402);
+            low.elements.get_mut(&0x402).unwrap()[el::XP..el::XP + 4].copy_from_slice(&1u32.to_le_bytes());
+            assert_eq!(grid_state(&low.elements[&0x402], g).level().unwrap_or(0), 0);
+            assert_eq!(change_step(&mut low, 0x402, high.index as i8).unwrap_err().status, Status::NotAvailable);
+        }
     }
 
     #[test]
