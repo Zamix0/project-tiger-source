@@ -80,7 +80,9 @@ cargo run --manifest-path ps4/d1-server/Cargo.toml --bin d1-responder -- --knobs
 | `D1_ORACLE_SERVE` | `1` | Run one d1-oracle process for every codec call instead of one per call (0 = one per call) |
 | `D1_ORACLE_WORKDIR` | `<unset>` | Working folder for the d1-oracle calls a live equip makes (art arrangement, default dyes, weapon stats) |
 | `D1_TALENT_NODE_TOOL` | `<unset>` | tools/item_manager/talent_node.py: a talent node chosen in game (802) is applied and pushed; unset = logged only |
-| `D1_PYTHON` | `python` | The Python that runs D1_TALENT_NODE_TOOL |
+| `D1_LIVE_PERK_REBUILD` | `<unset>` | 1 = opt-in: rebuild active sandbox perks (`0x798..0x838`), subclass ability rows (`0x40..0x194`), and derived armor stats (`0x838..0x8B8`) into `f0t1` and `character` via `D1_REBUILD_PERKS_TOOL` on equip (403), talent change (801/802), and activity join. Needs `D1_PYTHON`, `D1_PKGDIR`, and `D1_EBOOT`; fails closed (skips write) if any grid cannot be read. Unset/0 = off, as before |
+| `D1_REBUILD_PERKS_TOOL` | `<unset>` | Path to `tools/item_manager/rebuild_perks.py` (used only when `D1_LIVE_PERK_REBUILD=1`; falls back to sibling of `D1_TALENT_NODE_TOOL`) |
+| `D1_PYTHON` | `python` | The Python that runs `D1_TALENT_NODE_TOOL` and `D1_REBUILD_PERKS_TOOL` |
 | `D1_VEHICLE_OBJECT` | `<unset>` | Object record for an equipped sparrow whose definition names none (equipment entry 10) |
 | `D1_WEAPON_OBJECT_OVERRIDES` | `<unset>` | content=object,...: weapon object records used instead of the art table's on a live equip |
 | `D1_DISCORD_STATUS_FILE` | `<unset>` | Path of the Discord presence status file (JSON: details, state, image keys, start, updated). The responder writes it at sign-on (orbit); the activity host writes the activity it serves. Unset = off |

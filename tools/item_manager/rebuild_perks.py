@@ -110,10 +110,7 @@ def perks_for_spec(tg, spec: str | None, limit: int) -> list[int]:
     if g == 0xFFFF or not active_list:
         return []
     active = set(active_list)
-    try:
-        _, d, nodes = tg.read_grid(g)
-    except Exception:
-        return []
+    _, d, nodes = tg.read_grid(g)
 
     collected: list[int] = []
     random_idx = 0
@@ -179,10 +176,7 @@ def derive_item_stats(
     if grid == 0xFFFF or not active or eq_idx not in armor_slots:
         return totals
 
-    try:
-        _, d, nodes = tg.read_grid(grid)
-    except Exception:
-        return totals
+    _, d, nodes = tg.read_grid(grid)
 
     random_idx = 0
     for n in nodes:
@@ -270,4 +264,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print(f"rebuild_perks: {exc}", file=sys.stderr)
+        sys.exit(1)

@@ -2884,7 +2884,9 @@ const KNOBS: &[(&str, &str, &str)] = &[
     ("D1_ORACLE_SERVE", "1", "Run one d1-oracle process for every codec call instead of one per call (0 = one per call)"),
     ("D1_ORACLE_WORKDIR", "<unset>", "Working folder for the d1-oracle calls a live equip makes (art arrangement, default dyes, weapon stats)"),
     ("D1_TALENT_NODE_TOOL", "<unset>", "tools/item_manager/talent_node.py: a talent node chosen in game (802) is applied and pushed; unset = logged only"),
-    ("D1_PYTHON", "python", "The Python that runs D1_TALENT_NODE_TOOL"),
+    ("D1_LIVE_PERK_REBUILD", "<unset>", "1 = opt-in: rebuild active sandbox perks (`0x798..0x838`), subclass ability rows (`0x40..0x194`), and derived armor stats (`0x838..0x8B8`) into `f0t1` and `character` via `D1_REBUILD_PERKS_TOOL` on equip (403), talent change (801/802), and activity join. Needs `D1_PYTHON`, `D1_PKGDIR`, and `D1_EBOOT`; fails closed (skips write) if any grid cannot be read. Unset/0 = off, as before"),
+    ("D1_REBUILD_PERKS_TOOL", "<unset>", "Path to `tools/item_manager/rebuild_perks.py` (used only when `D1_LIVE_PERK_REBUILD=1`; falls back to sibling of `D1_TALENT_NODE_TOOL`)"),
+    ("D1_PYTHON", "python", "The Python that runs `D1_TALENT_NODE_TOOL` and `D1_REBUILD_PERKS_TOOL`"),
     ("D1_VEHICLE_OBJECT", "<unset>", "Object record for an equipped sparrow whose definition names none (equipment entry 10)"),
     ("D1_WEAPON_OBJECT_OVERRIDES", "<unset>", "content=object,...: weapon object records used instead of the art table's on a live equip"),
 
@@ -4385,7 +4387,7 @@ async fn main() -> Result<()> {
                                                                                 Err(e) => warn!("      [conv] ⛔ investment {id} push REFUSED by the push accept-set: {e}"),
                                                                             }
                                                                         }
-                                                                        if id == 801 || id == 802 {
+                                                                        if (id == 801 || id == 802) && player_store::live_perk_rebuild_enabled() {
                                                                             player_store::bump_loadout_generation();
                                                                             let who = crate::players::current();
                                                                             std::thread::spawn(move || {
@@ -4396,6 +4398,8 @@ async fn main() -> Result<()> {
                                                                                     }
                                                                                 });
                                                                             });
+                                                                        } else if id == 801 || id == 802 {
+                                                                            player_store::bump_loadout_generation();
                                                                         }
                                                                         Some(d1_bap::investment_message_response_with_body(i.sequence, id, st, &served.reply))
                                                                     } else {
@@ -4974,18 +4978,20 @@ async fn main() -> Result<()> {
                                                                             let mut f = d1_bap::reply_header(
                                                                                 TYPE_GET_ACTIVITY_HOST_PROXY_RESPONSE, i.sequence);
                                                                             f.extend_from_slice(&body);
-                                                                            let who = crate::players::current();
-                                                                            std::thread::spawn(move || {
-                                                                                for delay in [12u64, 12u64] {
-                                                                                    std::thread::sleep(std::time::Duration::from_secs(delay));
-                                                                                    crate::players::run_as(who, || {
-                                                                                        match player_store::rebuild_equipped_perks_and_queue_push() {
-                                                                                            Ok(what) => warn!("      ⭐⭐ ACTIVITY JOIN PERKS PUSH: {what}"),
-                                                                                            Err(e) => warn!("      ⛔ activity join perks push skipped: {e:#}"),
-                                                                                        }
-                                                                                    });
-                                                                                }
-                                                                            });
+                                                                            if player_store::live_perk_rebuild_enabled() {
+                                                                                let who = crate::players::current();
+                                                                                std::thread::spawn(move || {
+                                                                                    for delay in [12u64, 12u64] {
+                                                                                        std::thread::sleep(std::time::Duration::from_secs(delay));
+                                                                                        crate::players::run_as(who, || {
+                                                                                            match player_store::rebuild_equipped_perks_and_queue_push() {
+                                                                                                Ok(what) => warn!("      ⭐⭐ ACTIVITY JOIN PERKS PUSH: {what}"),
+                                                                                                Err(e) => warn!("      ⛔ activity join perks push skipped: {e:#}"),
+                                                                                            }
+                                                                                        });
+                                                                                    }
+                                                                                });
+                                                                            }
                                                                             Some(f)
                                                                         }
                                                                         Err(e) => {

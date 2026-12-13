@@ -2282,6 +2282,7 @@ pub fn grant_equipment(grant_peer: &[u8]) -> anyhow::Result<(Vec<u8>, Vec<u8>)> 
     if stored {
         s.chr_mut().character = Some(character.clone());
     }
+    bump_loadout_generation();
     s.save("a pickup's equipment")?;
     Ok((peer, character))
 }
@@ -2837,6 +2838,12 @@ fn rekey_peer_card(peer: &[u8], key: u64, profile: u64) -> anyhow::Result<Vec<u8
     Ok(encoded)
 }
 
+/// Explicit opt-in for live perk and derived armor stat rebuilds (`D1_LIVE_PERK_REBUILD=1`).
+/// Default off so `D1_TALENT_NODE_TOOL` in `session-base.env` does not activate it implicitly.
+pub fn live_perk_rebuild_enabled() -> bool {
+    std::env::var("D1_LIVE_PERK_REBUILD").is_ok_and(|v| v == "1")
+}
+
 /// An equip in the game: the in-world loadout follows. The character screen reads the profile (the
 /// vendor state pushes it), but the Guardian in the world is rebuilt from the peer card's and the
 /// character object's equipment lists, which only a loot grant changed: so the game showed the new
@@ -2844,7 +2851,7 @@ fn rekey_peer_card(peer: &[u8], key: u64, profile: u64) -> anyhow::Result<Vec<u8
 /// `index`) into both stored objects with its art numbers and queues them for the next echo.
 pub fn follow_equip(instance: u64, content: u16, index: usize) -> anyhow::Result<String> {
     anyhow::ensure!(index < 20, "equipped entry {index} is out of range");
-    let m = global().ok_or_else(|| anyhow::anyhow!("the store is off (D1_STORE)"))?;
+    let m = current_store().ok_or_else(|| anyhow::anyhow!("the store is off (D1_STORE)"))?;
     let oracle = crate::vendor::oracle_path();
     let class = std::env::var("D1_CHARACTER_CLASS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0u8);
     let (element, peer_at, peer, key, (character, stored)) = {
@@ -2882,9 +2889,9 @@ pub fn follow_equip(instance: u64, content: u16, index: usize) -> anyhow::Result
     bump_loadout_generation();
     let mut table_note = String::new();
     // Rebuild subclass ability rows (+0x40..+0x194), all 4 sandbox perk tables (+0x798..+0x838),
-    // and derived armor stats (+0x838..+0x8B8). Snapshot specs under the lock, then run Python
-    // outside the lock with a bounded timeout so the store mutex is never held across I/O.
-    if matches!(index, 0..=8 | 11 | 16) {
+    // and derived armor stats (+0x838..+0x8B8) when opted in via `D1_LIVE_PERK_REBUILD=1`.
+    // Snapshot specs under the lock, then run Python outside the lock with a bounded timeout.
+    if live_perk_rebuild_enabled() && matches!(index, 0..=8 | 11 | 16) {
         let specs = m.lock().ok().and_then(|s| collect_perk_specs(&s).ok());
         match specs.and_then(|sp| run_rebuild_perks(&sp, PERK_REBUILD_TIMEOUT).ok()) {
             Some(result) => match apply_perk_result(&result, &mut peer_obj, Some(&mut char_obj)) {
@@ -2904,6 +2911,17 @@ pub fn follow_equip(instance: u64, content: u16, index: usize) -> anyhow::Result
                 }
             }
             None => {}
+        }
+    } else if index == 0 {
+        match subclass_abilities_for(&element, &peer_obj) {
+            Ok(rebuilt) => {
+                let rows = 0x40..0x194;
+                let perks = 0x798..0x7D8;
+                peer_obj[rows.clone()].copy_from_slice(&rebuilt[rows]);
+                peer_obj[perks.clone()].copy_from_slice(&rebuilt[perks]);
+                table_note = ", its abilities".into();
+            }
+            Err(e) => tracing::warn!("      ⛔ equip: subclass abilities not rebuilt ({e:#})"),
         }
     }
     if let Some(slot) = index.checked_sub(6).filter(|s| *s < 3) {
@@ -3066,6 +3084,12 @@ fn run_rebuild_perks(specs: &PerkSpecs, timeout: std::time::Duration) -> anyhow:
     for ss in &specs.stat_items {
         cmd.arg("--stat-item").arg(ss);
     }
+    run_rebuild_perks_cmd(cmd, timeout)
+}
+
+/// Spawn `cmd` outside any store lock, enforcing a hard `timeout` (`kill` + `wait` on expiry)
+/// and parsing the final JSON line from stdout. Fails closed on non-zero exit or timeout.
+fn run_rebuild_perks_cmd(mut cmd: std::process::Command, timeout: std::time::Duration) -> anyhow::Result<Value> {
     let mut child = cmd.spawn()?;
     let deadline = std::time::Instant::now() + timeout;
     loop {
@@ -3075,7 +3099,7 @@ fn run_rebuild_perks(specs: &PerkSpecs, timeout: std::time::Duration) -> anyhow:
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            anyhow::bail!("rebuild_perks timed out after {}s", timeout.as_secs());
+            anyhow::bail!("rebuild_perks timed out after {}ms", timeout.as_millis());
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
@@ -3214,6 +3238,7 @@ fn commit_perk_rebuild(
 /// for the current player (`current_store()`). Releases the store lock while Python and the codec
 /// run, and discards the result if a newer equip or character switch occurred in the meantime.
 pub fn rebuild_equipped_perks_and_queue_push() -> anyhow::Result<String> {
+    anyhow::ensure!(live_perk_rebuild_enabled(), "D1_LIVE_PERK_REBUILD is off");
     let m = current_store().ok_or_else(|| anyhow::anyhow!("no store"))?;
     let oracle = crate::vendor::oracle_path();
     let (orig_char, orig_gen, specs, peer_at, key, peer_bytes, char_bytes, stored) = {
@@ -3319,6 +3344,7 @@ pub fn apply_talent_node(instance: u64, node: u8) -> anyhow::Result<String> {
         let mut s = m.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
         s.put_item(instance, &new_element);
         s.chr_mut().roster[peer_at].payload = new_peer.clone();
+        bump_loadout_generation();
         s.save(&format!("talent node {node} of {instance:#x}"))?;
     }
     write_push_with_item(&profile, Some((instance, &new_element)))?;
@@ -5141,7 +5167,7 @@ fn run_command_inner(cmd: Command) -> anyhow::Result<String> {
                     return Ok(format!("activity {index} ({hash:#010x}): the profile already shows it started"));
                 }
                 let res = run_command(Command::Activity(index)).map(|w| format!("activity {index} ({hash:#010x}) served at the join: {w}"));
-                if res.is_ok() {
+                if res.is_ok() && live_perk_rebuild_enabled() {
                     std::thread::spawn(move || {
                         std::thread::sleep(std::time::Duration::from_secs(6));
                         crate::players::run_as(who, || {
@@ -5285,6 +5311,7 @@ fn set_card_level(level: u32) -> anyhow::Result<String> {
         if stored {
             s.chr_mut().character = Some(character.clone());
         }
+        bump_loadout_generation();
         s.save(&format!("level {level} on the cards"))?;
     }
     queue_loadout_push(peer, key, character)?;
@@ -7996,5 +8023,88 @@ content_index	stats
         crate::players::run_as(Some(a), || {
             assert_eq!(take_loadout_push(), Some((vec![0xAA], 0x501, vec![0xA1])));
         });
+    }
+
+    #[test]
+    fn run_rebuild_perks_missing_tool_returns_err_and_skips_write() {
+        let specs = PerkSpecs {
+            subclass: None,
+            primary: Some("1360:0,1:0000000000000000".into()),
+            special: None,
+            heavy: None,
+            items: Vec::new(),
+            stat_items: Vec::new(),
+        };
+        let mut cmd = std::process::Command::new("nonexistent-d1-rebuild-tool-binary");
+        cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        assert!(run_rebuild_perks_cmd(cmd, std::time::Duration::from_millis(200)).is_err());
+        // With D1_LIVE_PERK_REBUILD unset (default), rebuild_equipped_perks_and_queue_push refuses.
+        if std::env::var_os("D1_LIVE_PERK_REBUILD").is_none() {
+            assert!(!live_perk_rebuild_enabled());
+            assert!(rebuild_equipped_perks_and_queue_push().is_err());
+        }
+        let _ = specs;
+    }
+
+    #[test]
+    fn run_rebuild_perks_enforces_timeout() {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("ping");
+            c.args(["-n", "6", "127.0.0.1"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("5");
+            c
+        };
+        cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        let err = run_rebuild_perks_cmd(cmd, std::time::Duration::from_millis(120)).unwrap_err();
+        assert!(err.to_string().contains("timed out"), "expected timeout error, got: {err:#}");
+    }
+
+    #[test]
+    fn apply_perk_result_writes_all_four_perk_tables_and_derived_stats() {
+        let shift = CHARACTER_EQUIPMENT_AT - PEER_EQUIPMENT_AT;
+        let mut peer = vec![0u8; 0x900];
+        let mut char_obj = vec![0u8; 0x900 + shift];
+        // Initialize general_stats (+0x838) with Light=400 in slot 0 and 0xFF sentinels elsewhere.
+        for i in 0..16usize {
+            peer[0x838 + 8 * i] = if i == 0 { 0 } else { 0xFF };
+        }
+        peer[0x83C..0x840].copy_from_slice(&400u32.to_le_bytes());
+
+        let result = serde_json::json!({
+            "ok": true,
+            "slots": [{ "slot": 0, "row": 2, "options": ["0x11223344"] }],
+            "char_perks": [104, 101],
+            "primary_perks": [412, 404],
+            "special_perks": [543],
+            "heavy_perks": [435, 438],
+            "char_stats": { "1": 2800, "5": 131, "6": 332, "7": 266 }
+        });
+        let n = apply_perk_result(&result, &mut peer, Some(&mut char_obj)).unwrap();
+        assert_eq!(n, 7);
+        assert_eq!(peer[0x40], 2);
+        assert_eq!(u32::from_le_bytes(peer[0x44..0x48].try_into().unwrap()), 0x1122_3344);
+        assert_eq!(u16::from_le_bytes(peer[0x798..0x79A].try_into().unwrap()), 104);
+        assert_eq!(u16::from_le_bytes(peer[0x79C..0x79E].try_into().unwrap()), 256, "unused padded with 256");
+        assert_eq!(u16::from_le_bytes(peer[0x7D8..0x7DA].try_into().unwrap()), 412);
+        assert_eq!(u16::from_le_bytes(peer[0x7DA..0x7DC].try_into().unwrap()), 404);
+        assert_eq!(u16::from_le_bytes(peer[0x7F8..0x7FA].try_into().unwrap()), 543);
+        assert_eq!(u16::from_le_bytes(peer[0x818..0x81A].try_into().unwrap()), 435);
+        // Check Light preserved + derived Defense/Int/Dis/Str written to both peer and char_obj.
+        let stat_of = |buf: &[u8], base: usize, key: u8| -> Option<u32> {
+            (0..16usize).find_map(|i| {
+                let off = base + 8 * i;
+                (buf[off] == key).then(|| u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap()))
+            })
+        };
+        for (k, want) in [(0u8, 400u32), (1, 2800), (5, 131), (6, 332), (7, 266)] {
+            assert_eq!(stat_of(&peer, 0x838, k), Some(want), "peer stat {k}");
+            assert_eq!(stat_of(&char_obj, 0x838 + shift, k), Some(want), "char_obj stat {k}");
+        }
     }
 }
