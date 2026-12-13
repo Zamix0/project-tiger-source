@@ -247,6 +247,36 @@ impl StatCurve {
     }
 }
 
+/// Invert the exported 56578 Light curve (`stat-curves.json` index 0, hash `2_391_494_160`) to the
+/// equivalent rating level `x` for a displayed Light value `y`: piecewise-linear over `points`
+/// (`[0, 3], [1, 5], [20, 100], [40, 200], [45, 250], [50, 300], [60, 400], [70, 500], [80, 600]`).
+pub fn level_for_light(light: u32) -> Option<f32> {
+    let curve = stat_curves()
+        .iter()
+        .find(|c| c.index == 0 || c.hash == 2_391_494_160)?;
+    let pts = &curve.points;
+    let first = *pts.first()?;
+    let last = *pts.last()?;
+    let y = light as f32;
+    if y <= first[1] as f32 {
+        return Some(first[0] as f32);
+    }
+    if y >= last[1] as f32 {
+        return Some(last[0] as f32);
+    }
+    for w in pts.windows(2) {
+        let (x0, y0) = (w[0][0] as f32, w[0][1] as f32);
+        let (x1, y1) = (w[1][0] as f32, w[1][1] as f32);
+        if y <= y1 {
+            if (y1 - y0).abs() < f32::EPSILON {
+                return Some(x1);
+            }
+            return Some(x0 + (y - y0) / (y1 - y0) * (x1 - x0));
+        }
+    }
+    Some(last[0] as f32)
+}
+
 /// Infusion in the client's pre-display primary-stat coordinates, not displayed Attack/Defense.
 /// Its floor is a sample of the Attack quality curve, not the literal table index.
 pub fn infusion_gain(tier_hash: u32, diff: f32) -> Option<f32> {
@@ -321,5 +351,24 @@ mod tests {
         let attack = stat_curves().iter().find(|c| c.hash == 368428387).unwrap();
         assert_eq!(attack.primary(40, 0), Some(200));
         assert_eq!(attack.primary(40, 10), Some(210));
+    }
+
+    #[test]
+    fn level_for_light_inverts_exported_light_curve() {
+        let cases = [
+            (3u32, 0.0f32),
+            (5, 1.0),
+            (100, 20.0),
+            (200, 40.0),
+            (260, 46.0),
+            (300, 50.0),
+            (332, 53.2),
+            (400, 60.0),
+            (600, 80.0),
+        ];
+        for (light, want) in cases {
+            let got = level_for_light(light).expect("curve 0 present");
+            assert!((got - want).abs() < 1e-4, "light={light}: got {got}, want {want}");
+        }
     }
 }
