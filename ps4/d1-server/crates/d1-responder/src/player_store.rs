@@ -2756,29 +2756,60 @@ fn write_card_level(char_obj: &mut [u8], level: Option<u32>) {
     }
 }
 
-/// The peer card and character object an equip changed, waiting for the next echo to push them as
-/// family-0 and family-3 deltas: (peer card, its key, character object).
-fn loadout_pushes() -> &'static Mutex<Option<(Vec<u8>, u64, Vec<u8>)>> {
-    static P: OnceLock<Mutex<Option<(Vec<u8>, u64, Vec<u8>)>>> = OnceLock::new();
-    P.get_or_init(|| Mutex::new(None))
+/// Current player's key for per-player loadout pushes and generation tracking (0 = primary player).
+fn player_push_key() -> u64 {
+    crate::players::current().map(|id| id.account).unwrap_or(0)
+}
+
+/// Per-player peer card and character object an equip or perk rebuild changed, waiting for that
+/// player's next echo to push them as family-0 and family-3 deltas: (peer card, key, character).
+fn loadout_pushes() -> &'static Mutex<std::collections::HashMap<u64, (Vec<u8>, u64, Vec<u8>)>> {
+    static P: OnceLock<Mutex<std::collections::HashMap<u64, (Vec<u8>, u64, Vec<u8>)>>> = OnceLock::new();
+    P.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Per-player monotonic loadout generation counter, bumped on every equip (403) and talent change
+/// (801/802) so a delayed background perk rebuild never overwrites a newer equip or character switch.
+fn loadout_generations() -> &'static Mutex<std::collections::HashMap<u64, u64>> {
+    static G: OnceLock<Mutex<std::collections::HashMap<u64, u64>>> = OnceLock::new();
+    G.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Advance the current player's loadout generation counter and return the new value.
+pub fn bump_loadout_generation() -> u64 {
+    let pk = player_push_key();
+    let Ok(mut g) = loadout_generations().lock() else { return 0 };
+    let next = g.get(&pk).copied().unwrap_or(0).wrapping_add(1);
+    g.insert(pk, next);
+    next
+}
+
+fn current_loadout_generation() -> u64 {
+    let pk = player_push_key();
+    loadout_generations().lock().ok().and_then(|g| g.get(&pk).copied()).unwrap_or(0)
+}
+
+fn queue_loadout_push(peer: Vec<u8>, key: u64, character: Vec<u8>) -> anyhow::Result<()> {
+    let pk = player_push_key();
+    loadout_pushes()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("poisoned"))?
+        .insert(pk, (peer, key, character));
+    Ok(())
 }
 
 /// Whether anything waits to be pushed: the profile or account push file, or an equip's loadout.
 pub fn push_waiting() -> bool {
+    let pk = player_push_key();
     profile_push_file().is_some_and(|p| p.exists())
         || account_push_file().is_some_and(|p| p.exists())
-        || loadout_pushes().lock().is_ok_and(|p| p.is_some())
+        || loadout_pushes().lock().is_ok_and(|p| p.contains_key(&pk))
 }
 
-/// The loadout an equip changed, for the connection to push (taken once). With
-/// `D1_ROSTER_CARDS_PROFILE_SOID=1` the peer card goes under the profile SOID, the key the sign-in
-/// served the roster cards with ([`cards_keyed_to_profile`]); pushed under the stored link key it named
-/// an object the client did not hold, and the client dropped the connection (error code PONY on an
-/// emblem swap, 10 Dec; one observation, unverified in game). The rekey is computed from the profile
-/// being pushed (its own profile SOID and the card's link key), not from what was last served. A card
-/// that does not rekey, or the knob off, is pushed as before.
+/// The loadout an equip changed for the current player, taken once for the connection to push.
 pub fn take_loadout_push() -> Option<(Vec<u8>, u64, Vec<u8>)> {
-    let (peer, key, character) = loadout_pushes().lock().ok()?.take()?;
+    let pk = player_push_key();
+    let (peer, key, character) = loadout_pushes().lock().ok()?.remove(&pk)?;
     if !roster_cards_profile_soid_enabled() {
         return Some((peer, key, character));
     }
@@ -2848,20 +2879,31 @@ pub fn follow_equip(instance: u64, content: u16, index: usize) -> anyhow::Result
         write_entry_dyes(&mut peer_obj[p..p + 64], d);
         write_entry_dyes(&mut char_obj[c..c + 64], d);
     }
+    bump_loadout_generation();
     let mut table_note = String::new();
-    // A subclass: its abilities (the peer view's rows and perks) come from its grid's active nodes,
-    // rebuilt by the talent tool in its no-change mode (node -1); without it the old subclass's
-    // abilities stayed (item manager, 14 Nov).
-    if index == 0 {
-        match subclass_abilities_for(&element, &peer_obj) {
-            Ok(rebuilt) => {
-                let rows = 0x40..0x194; // 5 rows x 68 B (d1-character-fixup.py PEER_ROWS, ROW_SIZE)
-                let perks = 0x798..0x7D8;
-                peer_obj[rows.clone()].copy_from_slice(&rebuilt[rows]);
-                peer_obj[perks.clone()].copy_from_slice(&rebuilt[perks]);
-                table_note = ", its abilities".into();
+    // Rebuild subclass ability rows (+0x40..+0x194), all 4 sandbox perk tables (+0x798..+0x838),
+    // and derived armor stats (+0x838..+0x8B8). Snapshot specs under the lock, then run Python
+    // outside the lock with a bounded timeout so the store mutex is never held across I/O.
+    if matches!(index, 0..=8 | 11 | 16) {
+        let specs = m.lock().ok().and_then(|s| collect_perk_specs(&s).ok());
+        match specs.and_then(|sp| run_rebuild_perks(&sp, PERK_REBUILD_TIMEOUT).ok()) {
+            Some(result) => match apply_perk_result(&result, &mut peer_obj, Some(&mut char_obj)) {
+                Ok(n) => table_note.push_str(&format!(", {n} active perks")),
+                Err(e) => tracing::warn!("      ⛔ equip: perks apply failed ({e:#})"),
+            },
+            None if index == 0 => {
+                match subclass_abilities_for(&element, &peer_obj) {
+                    Ok(rebuilt) => {
+                        let rows = 0x40..0x194;
+                        let perks = 0x798..0x7D8;
+                        peer_obj[rows.clone()].copy_from_slice(&rebuilt[rows]);
+                        peer_obj[perks.clone()].copy_from_slice(&rebuilt[perks]);
+                        table_note = ", its abilities".into();
+                    }
+                    Err(e2) => tracing::warn!("      ⛔ equip: subclass abilities not rebuilt ({e2:#})"),
+                }
             }
-            Err(e) => tracing::warn!("      ⛔ equip: subclass abilities not rebuilt ({e:#})"),
+            None => {}
         }
     }
     if let Some(slot) = index.checked_sub(6).filter(|s| *s < 3) {
@@ -2895,8 +2937,316 @@ pub fn follow_equip(instance: u64, content: u16, index: usize) -> anyhow::Result
         }
         s.save(&format!("equip {instance:#x}: the loadout follows"))?;
     }
-    *loadout_pushes().lock().map_err(|_| anyhow::anyhow!("poisoned"))? = Some((peer, key, character));
+    queue_loadout_push(peer, key, character)?;
     Ok(format!("entry {index}: content {content}, arrangement {arrangement}, weapon object {weapon_object}{table_note}; peer card and character queued"))
+}
+
+const PERK_REBUILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+struct PerkSpecs {
+    subclass: Option<String>,
+    primary: Option<String>,
+    special: Option<String>,
+    heavy: Option<String>,
+    items: Vec<String>,
+    stat_items: Vec<String>,
+}
+
+/// Snapshot equipped item grid/roll/level CLI arguments from `s.chr()` while the store lock is held.
+fn collect_perk_specs(s: &Store) -> anyhow::Result<PerkSpecs> {
+    let profile = s
+        .chr()
+        .profile_object
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("no decoded profile_object"))?;
+    let items = &s.chr().items;
+
+    let decode_equipped = |eq_idx: usize| -> Option<Vec<u8>> {
+        let at = crate::progression::layout::EQUIPPED + 8 * eq_idx;
+        let soid = u64::from_le_bytes(profile.get(at..at + 8)?.try_into().ok()?);
+        if soid == 0 {
+            return None;
+        }
+        let wire = &items.iter().find(|i| i.soid == soid)?.element;
+        let el = if wire.len() == 184 {
+            wire.clone()
+        } else {
+            d1_rsat::decode(ITEM_ELEMENT_TAG, wire).ok()?.object
+        };
+        if el.len() < 0x86 {
+            return None;
+        }
+        Some(el)
+    };
+
+    let grid_spec = |eq_idx: usize| -> Option<String> {
+        let el = decode_equipped(eq_idx)?;
+        let grid = u16::from_le_bytes(el[0x58..0x5A].try_into().ok()?);
+        if grid == 0xFFFF {
+            return None;
+        }
+        let active: Vec<String> = (0..36usize)
+            .filter(|&i| el[0x5A + i] > 0)
+            .map(|i| i.to_string())
+            .collect();
+        if active.is_empty() {
+            return None;
+        }
+        let roll_hex: String = el[0x7E..0x86].iter().map(|b| format!("{b:02x}")).collect();
+        Some(format!("{grid}:{}:{roll_hex}", active.join(",")))
+    };
+
+    let stat_spec = |eq_idx: usize| -> Option<String> {
+        let el = decode_equipped(eq_idx)?;
+        let grid = u16::from_le_bytes(el[0x58..0x5A].try_into().ok()?);
+        let active: Vec<String> = (0..36usize)
+            .filter(|&i| el[0x5A + i] > 0)
+            .map(|i| i.to_string())
+            .collect();
+        let roll_hex: String = el[0x7E..0x86].iter().map(|b| format!("{b:02x}")).collect();
+        let level = i32::from_le_bytes(el[0x18..0x1C].try_into().ok()?);
+        let curve_off = i16::from_le_bytes(el[0x20..0x22].try_into().ok()?);
+        Some(format!("{eq_idx}:{grid}:{}:{roll_hex}:{level}:{curve_off}", active.join(",")))
+    };
+
+    let mut gear_items = Vec::new();
+    let mut stat_items = Vec::new();
+    for eq_idx in [16usize, 1, 2, 3, 4, 5, 11] {
+        if let Some(spec) = grid_spec(eq_idx) {
+            gear_items.push(spec);
+        }
+        if let Some(ss) = stat_spec(eq_idx) {
+            stat_items.push(ss);
+        }
+    }
+    Ok(PerkSpecs {
+        subclass: grid_spec(0),
+        primary: grid_spec(6),
+        special: grid_spec(7),
+        heavy: grid_spec(8),
+        items: gear_items,
+        stat_items,
+    })
+}
+
+/// Run `tools/item_manager/rebuild_perks.py` outside any store lock, bounded by `timeout`.
+fn run_rebuild_perks(specs: &PerkSpecs, timeout: std::time::Duration) -> anyhow::Result<Value> {
+    let tool = std::env::var("D1_REBUILD_PERKS_TOOL")
+        .or_else(|_| {
+            std::env::var("D1_TALENT_NODE_TOOL").map(|p| {
+                std::path::Path::new(&p)
+                    .with_file_name("rebuild_perks.py")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        })
+        .map_err(|_| anyhow::anyhow!("D1_REBUILD_PERKS_TOOL is unset"))?;
+    anyhow::ensure!(std::path::Path::new(&tool).is_file(), "rebuild_perks tool not found: {tool}");
+    let python = std::env::var("D1_PYTHON").unwrap_or_else(|_| "python".into());
+    let mut cmd = std::process::Command::new(&python);
+    cmd.arg("-I")
+        .arg(&tool)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(sub) = &specs.subclass {
+        cmd.arg("--subclass").arg(sub);
+    }
+    if let Some(p) = &specs.primary {
+        cmd.arg("--primary").arg(p);
+    }
+    if let Some(sp) = &specs.special {
+        cmd.arg("--special").arg(sp);
+    }
+    if let Some(hv) = &specs.heavy {
+        cmd.arg("--heavy").arg(hv);
+    }
+    for spec in &specs.items {
+        cmd.arg("--item").arg(spec);
+    }
+    for ss in &specs.stat_items {
+        cmd.arg("--stat-item").arg(ss);
+    }
+    let mut child = cmd.spawn()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("rebuild_perks timed out after {}s", timeout.as_secs());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let out = child.wait_with_output()?;
+    anyhow::ensure!(
+        out.status.success(),
+        "rebuild_perks failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let result: Value = text
+        .lines()
+        .rev()
+        .find_map(|l| serde_json::from_str(l.trim()).ok())
+        .ok_or_else(|| anyhow::anyhow!("rebuild_perks printed no JSON"))?;
+    anyhow::ensure!(result["ok"].as_bool() == Some(true), "rebuild_perks returned !ok");
+    Ok(result)
+}
+
+/// Apply `rebuild_perks.py` JSON output into decoded `peer_obj` and optionally `char_obj`.
+fn apply_perk_result(
+    result: &Value,
+    peer_obj: &mut [u8],
+    char_obj: Option<&mut [u8]>,
+) -> anyhow::Result<usize> {
+    if let Some(slots) = result["slots"].as_array() {
+        for slot in slots {
+            let idx = slot["slot"].as_u64().unwrap_or(99) as usize;
+            if idx >= 5 {
+                continue;
+            }
+            let at = 0x40 + 68 * idx;
+            if peer_obj.len() < at + 68 {
+                continue;
+            }
+            peer_obj[at] = slot["row"].as_u64().unwrap_or(0) as u8;
+            let opts = slot["options"].as_array();
+            for k in 0..16usize {
+                let val: u32 = opts
+                    .and_then(|a| a.get(k))
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                    .unwrap_or(0);
+                peer_obj[at + 4 + 4 * k..at + 8 + 4 * k].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+    }
+
+    let mut write_perk_slice = |key: &str, offset: usize, cap: usize| -> usize {
+        let arr = result[key].as_array();
+        let mut n = 0usize;
+        if peer_obj.len() >= offset + 2 * cap {
+            for k in 0..cap {
+                let p: u16 = arr
+                    .and_then(|a| a.get(k))
+                    .and_then(|v| v.as_u64())
+                    .map(|v| {
+                        n += 1;
+                        v as u16
+                    })
+                    .unwrap_or(256);
+                peer_obj[offset + 2 * k..offset + 2 * k + 2].copy_from_slice(&p.to_le_bytes());
+            }
+        }
+        n
+    };
+
+    let mut count = 0usize;
+    count += write_perk_slice("char_perks", 0x798, 32);
+    count += write_perk_slice("primary_perks", 0x7D8, 16);
+    count += write_perk_slice("special_perks", 0x7F8, 16);
+    count += write_perk_slice("heavy_perks", 0x818, 16);
+
+    if let Some(stats_obj) = result["char_stats"].as_object() {
+        if peer_obj.len() >= 0x8B8 {
+            for (k_str, v_val) in stats_obj {
+                let Ok(stat_key) = k_str.parse::<u8>() else { continue };
+                let Some(val) = v_val.as_u64() else { continue };
+                let slot = (0..16usize)
+                    .find(|&i| peer_obj[0x838 + 8 * i] == stat_key)
+                    .or_else(|| (0..16usize).find(|&i| peer_obj[0x838 + 8 * i] == 0xFF));
+                if let Some(i) = slot {
+                    let off = 0x838 + 8 * i;
+                    peer_obj[off] = stat_key;
+                    peer_obj[off + 1..off + 4].fill(0);
+                    peer_obj[off + 4..off + 8].copy_from_slice(&(val as u32).to_le_bytes());
+                }
+            }
+        }
+    }
+
+    if let Some(co) = char_obj {
+        let shift = CHARACTER_EQUIPMENT_AT - PEER_EQUIPMENT_AT;
+        if peer_obj.len() >= 0x8B8 && co.len() >= 0x8B8 + shift {
+            co[0x40 + shift..0x194 + shift].copy_from_slice(&peer_obj[0x40..0x194]);
+            co[0x798 + shift..0x8B8 + shift].copy_from_slice(&peer_obj[0x798..0x8B8]);
+        } else if peer_obj.len() >= 0x838 && co.len() >= 0x838 + shift {
+            co[0x40 + shift..0x194 + shift].copy_from_slice(&peer_obj[0x40..0x194]);
+            co[0x798 + shift..0x838 + shift].copy_from_slice(&peer_obj[0x798..0x838]);
+        }
+    }
+    Ok(count)
+}
+
+/// Commit a completed perk rebuild only if the originating character and loadout generation are
+/// still current; returns `Ok(false)` and discards the result when stale.
+fn commit_perk_rebuild(
+    m: &Mutex<Store>,
+    orig_char: u64,
+    orig_gen: u64,
+    peer_at: usize,
+    key: u64,
+    peer: Vec<u8>,
+    character: Vec<u8>,
+    stored: bool,
+) -> anyhow::Result<bool> {
+    {
+        let mut s = m.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        if s.character_soid() != orig_char || current_loadout_generation() != orig_gen {
+            return Ok(false);
+        }
+        if peer_at >= s.chr().roster.len() {
+            return Ok(false);
+        }
+        s.chr_mut().roster[peer_at].payload = peer.clone();
+        if stored {
+            s.chr_mut().character = Some(character.clone());
+        }
+        s.save("rebuilt active perks in peer view")?;
+    }
+    queue_loadout_push(peer, key, character)?;
+    Ok(true)
+}
+
+/// Rebuild active perks, subclass ability rows, and derived armor stats in `f0t1` + `character`
+/// for the current player (`current_store()`). Releases the store lock while Python and the codec
+/// run, and discards the result if a newer equip or character switch occurred in the meantime.
+pub fn rebuild_equipped_perks_and_queue_push() -> anyhow::Result<String> {
+    let m = current_store().ok_or_else(|| anyhow::anyhow!("no store"))?;
+    let oracle = crate::vendor::oracle_path();
+    let (orig_char, orig_gen, specs, peer_at, key, peer_bytes, char_bytes, stored) = {
+        let s = m.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        let orig_char = s.character_soid();
+        let orig_gen = current_loadout_generation();
+        let specs = collect_perk_specs(&s)?;
+        let (peer_at, key, peer_bytes) = s
+            .chr()
+            .roster
+            .iter()
+            .enumerate()
+            .find_map(|(i, c)| {
+                let hex = c.name.strip_prefix("f0t1-")?.strip_suffix(".bin")?;
+                let key = u64::from_str_radix(hex, 16).ok()?;
+                Some((i, key, c.payload.clone()))
+            })
+            .ok_or_else(|| anyhow::anyhow!("no f0t1 peer card in store"))?;
+        let (char_bytes, stored) = character_or_derived(&s, &oracle)?;
+        (orig_char, orig_gen, specs, peer_at, key, peer_bytes, char_bytes, stored)
+    };
+    let result = run_rebuild_perks(&specs, PERK_REBUILD_TIMEOUT)?;
+    let mut peer_obj = decoded(&oracle, PEER_TAG, &peer_bytes)?;
+    let mut char_obj = decoded(&oracle, CARD_TAG, &char_bytes)?;
+    let count = apply_perk_result(&result, &mut peer_obj, Some(&mut char_obj))?;
+    let peer_enc = crate::vendor::encode(&oracle, PEER_TAG, &peer_obj, &crate::vendor::unique_name("perks"))?.0;
+    let char_enc = crate::vendor::encode(&oracle, CARD_TAG, &char_obj, &crate::vendor::unique_name("perks"))?.0;
+    remember_decoded(PEER_TAG, &peer_enc, &peer_obj);
+    remember_decoded(CARD_TAG, &char_enc, &char_obj);
+    if !commit_perk_rebuild(m, orig_char, orig_gen, peer_at, key, peer_enc, char_enc, stored)? {
+        return Ok("discarded stale perk rebuild (newer equip or character switch)".into());
+    }
+    Ok(format!("{count} active sandbox perks pushed to peer view"))
 }
 
 /// The peer view (decoded) with the abilities of `element`'s grid and active nodes: the talent tool
@@ -2974,7 +3324,7 @@ pub fn apply_talent_node(instance: u64, node: u8) -> anyhow::Result<String> {
     write_push_with_item(&profile, Some((instance, &new_element)))?;
     // The peer view changes only for a subclass (its abilities); a weapon's node is the item alone.
     if result["subclass"].as_bool() != Some(false) {
-        *loadout_pushes().lock().map_err(|_| anyhow::anyhow!("poisoned"))? = Some((new_peer, key, character));
+        queue_loadout_push(new_peer, key, character)?;
     }
     Ok(format!("item {instance:#x} node {node}: grid {}, active {}{}", result["grid"], result["active"],
                if result["subclass"].as_bool() == Some(false) { " (not a subclass: item only)" } else { "" }))
@@ -4790,7 +5140,19 @@ fn run_command_inner(cmd: Command) -> anyhow::Result<String> {
                 if shown == Some((index, false)) {
                     return Ok(format!("activity {index} ({hash:#010x}): the profile already shows it started"));
                 }
-                run_command(Command::Activity(index)).map(|w| format!("activity {index} ({hash:#010x}) served at the join: {w}"))
+                let res = run_command(Command::Activity(index)).map(|w| format!("activity {index} ({hash:#010x}) served at the join: {w}"));
+                if res.is_ok() {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(6));
+                        crate::players::run_as(who, || {
+                            match rebuild_equipped_perks_and_queue_push() {
+                                Ok(what) => tracing::warn!("      ⭐⭐ JOIN PERKS PUSH: {what}"),
+                                Err(e) => tracing::warn!("      ⛔ join perks push skipped: {e:#}"),
+                            }
+                        });
+                    });
+                }
+                res
             });
         }
         Command::Ended(target, hash) => {
@@ -4925,7 +5287,7 @@ fn set_card_level(level: u32) -> anyhow::Result<String> {
         }
         s.save(&format!("level {level} on the cards"))?;
     }
-    *loadout_pushes().lock().map_err(|_| anyhow::anyhow!("poisoned"))? = Some((peer, key, character));
+    queue_loadout_push(peer, key, character)?;
     Ok(format!("cards at level {level}"))
 }
 
@@ -6048,7 +6410,7 @@ mod tests {
             assert_eq!(roster_cards_profile_soid_enabled(), on, "{v:?}");
         }
         std::env::remove_var("D1_ROSTER_CARDS_PROFILE_SOID");
-        *loadout_pushes().lock().unwrap() = Some((vec![1, 2, 3], 0x501, vec![4]));
+        queue_loadout_push(vec![1, 2, 3], 0x501, vec![4]).unwrap();
         assert_eq!(take_loadout_push(), Some((vec![1, 2, 3], 0x501, vec![4])), "knob off: pushed as queued");
         assert!(take_loadout_push().is_none(), "taken once");
 
@@ -7585,5 +7947,54 @@ content_index	stats
     fn activity_dash_clears_the_current_activity() {
         assert_eq!(parse_command("activity -").unwrap(), Command::ClearActivity);
         assert_eq!(parse_command("activity 164").unwrap(), Command::Activity(164));
+    }
+
+    #[test]
+    fn stale_perk_rebuild_is_discarded_after_newer_equip_or_character_switch() {
+        let dir = tempdir("stale-perk-rebuild");
+        let id = Identity { account: 0xD100_0000_0000_9901, character: 0xD100_0000_0000_9911, profile: 0xD100_0000_0000_9921 };
+        let mut s = Store::open(&dir.0, id.account, id.character, id.profile, &Sources::default()).unwrap();
+        s.chr_mut().roster.push(Card { name: "f0t1-d100000000000501.bin".into(), payload: vec![1, 2, 3] });
+        let m = Mutex::new(s);
+        crate::players::run_as(Some(id), || {
+            let orig_gen = bump_loadout_generation();
+            let orig_char = m.lock().unwrap().character_soid();
+            // 1. Newer equip bumps generation while worker was running -> stale rebuild discarded.
+            bump_loadout_generation();
+            let committed = commit_perk_rebuild(&m, orig_char, orig_gen, 0, 0x501, vec![9, 9], vec![8, 8], false).unwrap();
+            assert!(!committed, "stale rebuild after newer equip must be discarded");
+            assert_eq!(m.lock().unwrap().chr().roster[0].payload, vec![1, 2, 3], "store untouched");
+            assert!(take_loadout_push().is_none(), "no stale push queued");
+
+            // 2. Character switch changes active character SOID -> stale rebuild discarded.
+            let gen2 = current_loadout_generation();
+            let committed_char = commit_perk_rebuild(&m, orig_char ^ 0xFF, gen2, 0, 0x501, vec![7, 7], vec![6, 6], false).unwrap();
+            assert!(!committed_char, "stale rebuild after character switch must be discarded");
+            assert_eq!(m.lock().unwrap().chr().roster[0].payload, vec![1, 2, 3], "store untouched");
+            assert!(take_loadout_push().is_none(), "no stale push queued");
+
+            // 3. Matching character + generation commits and queues push for this player only.
+            let committed_ok = commit_perk_rebuild(&m, orig_char, gen2, 0, 0x501, vec![4, 5], vec![6, 7], false).unwrap();
+            assert!(committed_ok, "fresh rebuild commits");
+            assert_eq!(m.lock().unwrap().chr().roster[0].payload, vec![4, 5]);
+            assert_eq!(take_loadout_push(), Some((vec![4, 5], 0x501, vec![6, 7])));
+        });
+    }
+
+    #[test]
+    fn loadout_pushes_are_isolated_per_player() {
+        let a = Identity { account: 0xD100_0000_0000_AA01, character: 0xD100_0000_0000_AA11, profile: 0xD100_0000_0000_AA21 };
+        let b = Identity { account: 0xD100_0000_0000_BB01, character: 0xD100_0000_0000_BB11, profile: 0xD100_0000_0000_BB21 };
+        crate::players::run_as(Some(a), || {
+            queue_loadout_push(vec![0xAA], 0x501, vec![0xA1]).unwrap();
+        });
+        crate::players::run_as(Some(b), || {
+            assert!(take_loadout_push().is_none(), "player B must not receive player A's loadout push");
+            queue_loadout_push(vec![0xBB], 0x502, vec![0xB1]).unwrap();
+            assert_eq!(take_loadout_push(), Some((vec![0xBB], 0x502, vec![0xB1])));
+        });
+        crate::players::run_as(Some(a), || {
+            assert_eq!(take_loadout_push(), Some((vec![0xAA], 0x501, vec![0xA1])));
+        });
     }
 }

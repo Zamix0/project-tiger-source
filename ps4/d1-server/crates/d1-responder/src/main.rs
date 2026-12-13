@@ -4385,6 +4385,18 @@ async fn main() -> Result<()> {
                                                                                 Err(e) => warn!("      [conv] ⛔ investment {id} push REFUSED by the push accept-set: {e}"),
                                                                             }
                                                                         }
+                                                                        if id == 801 || id == 802 {
+                                                                            player_store::bump_loadout_generation();
+                                                                            let who = crate::players::current();
+                                                                            std::thread::spawn(move || {
+                                                                                crate::players::run_as(who, || {
+                                                                                    match player_store::rebuild_equipped_perks_and_queue_push() {
+                                                                                        Ok(what) => warn!("      ⭐⭐ PERKS REBUILT ({id}): {what}"),
+                                                                                        Err(e) => warn!("      ⛔ perks rebuild ({id}) skipped: {e:#}"),
+                                                                                    }
+                                                                                });
+                                                                            });
+                                                                        }
                                                                         Some(d1_bap::investment_message_response_with_body(i.sequence, id, st, &served.reply))
                                                                     } else {
                                                                     let schema_body = if id == d1_bap::INVESTMENT_MESSAGE_ID_503 {
@@ -4962,6 +4974,18 @@ async fn main() -> Result<()> {
                                                                             let mut f = d1_bap::reply_header(
                                                                                 TYPE_GET_ACTIVITY_HOST_PROXY_RESPONSE, i.sequence);
                                                                             f.extend_from_slice(&body);
+                                                                            let who = crate::players::current();
+                                                                            std::thread::spawn(move || {
+                                                                                for delay in [12u64, 12u64] {
+                                                                                    std::thread::sleep(std::time::Duration::from_secs(delay));
+                                                                                    crate::players::run_as(who, || {
+                                                                                        match player_store::rebuild_equipped_perks_and_queue_push() {
+                                                                                            Ok(what) => warn!("      ⭐⭐ ACTIVITY JOIN PERKS PUSH: {what}"),
+                                                                                            Err(e) => warn!("      ⛔ activity join perks push skipped: {e:#}"),
+                                                                                        }
+                                                                                    });
+                                                                                }
+                                                                            });
                                                                             Some(f)
                                                                         }
                                                                         Err(e) => {
