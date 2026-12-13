@@ -2700,11 +2700,26 @@ impl ScriptBridge {
             run.move_reached = true;
         }
         run.arrival = Some(Arrival::Cushion { region, until: now + cushion });
-        tracing::info!(
-            "script bridge: arrival in slice set {region} ({how}); its list goes out in full again, the script clock runs in {:.0} s",
-            cushion.as_secs_f64()
-        );
-        self.rows.request_full();
+        let relist = if run.list_slice != Some(region) {
+            run.activity.slice_list(region).map(|list| (list, run.skip_key(), run.activity.lifetime))
+        } else {
+            None
+        };
+        if let Some((list, skip_key, lifetime)) = relist {
+            tracing::info!(
+                "script bridge: arrival in slice set {region} ({how}); restoring its list ({} rows, in full), the script clock runs in {:.0} s",
+                list.len() + 1,
+                cushion.as_secs_f64()
+            );
+            run.list_slice = Some(region);
+            relist_rows(&mut self.rows, skip_key, list, &[lifetime]);
+        } else {
+            tracing::info!(
+                "script bridge: arrival in slice set {region} ({how}); its list goes out in full again, the script clock runs in {:.0} s",
+                cushion.as_secs_f64()
+            );
+            self.rows.request_full();
+        }
         if self.run.as_ref().is_some_and(|r| r.started) {
             self.send_active_bundles(region);
         }
@@ -2855,10 +2870,15 @@ impl ScriptBridge {
     fn activate_slice(&mut self, region: u32, now: Instant) {
         self.relist_public_start(region);
         // The new slice set's own list (generated tables): the live host sent its full list after
-        // the move, with the rows' current values.
+        // the move, with the rows' current values. Do not let an in-flight report from the old
+        // slice revert the list while a phase move to another slice set is in flight.
         let widen = self.relist_private_slices;
+        let moving_elsewhere = matches!(
+            self.run.as_ref().and_then(|r| r.arrival),
+            Some(Arrival::Moving { region: target, .. }) if target != region
+        );
         if let Some(run) = self.run.as_mut() {
-            if run.list_slice.is_some() && run.list_slice != Some(region) {
+            if !moving_elsewhere && run.list_slice.is_some() && run.list_slice != Some(region) {
                 // The live mission host relisted only for a private slice set a mission phase names.
                 let named = run.phase_slice == Some(region);
                 let phase_named = named || (widen && run.activity.mission_list.as_ref().is_some_and(|m| m.relists.contains_key(&region)));
@@ -8561,5 +8581,32 @@ mod tests {
         assert_eq!(v["assist_count"], 1);
         assert_eq!(v["assists"], serde_json::json!([line]));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inflight_old_slice_report_does_not_revert_outro_slice_list() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let mut b = bridge_delayed(&shared, false, false, profile_reveal(true), Duration::ZERO);
+        b.set_served_start(Some(25));
+        let mut t0 = Instant::now();
+        b.on_client_message(&join(7), 165, HOST, t0);
+        run_for(&mut b, &mut t0, 0.2, &mut Vec::new());
+        b.run.as_mut().unwrap().activity.mission_list = None;
+        assert_eq!(b.run.as_ref().unwrap().list_slice, Some(25));
+        // Phase moves to slice set 26 (Arrival::Moving { region: 26 }).
+        b.apply(SidecarMsg::Phase { index: 1, name: Some("cine_reveal_26".into()), name_hash: None, slice_hash: None, region: Some(26) }, t0);
+        assert_eq!(b.run.as_ref().unwrap().list_slice, Some(26));
+        assert!(b.holding_for_arrival());
+        // An in-flight udt 21 from the old slice (25, non-empty hash) arrives before the client
+        // finishes the teleport to 26: it must NOT revert list_slice back to 25.
+        let mut msg = vec![0u8; 0xC0];
+        msg[0xB8..0xBC].copy_from_slice(&25u32.to_le_bytes());
+        msg[0xBC..0xC0].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        b.on_client_message(&ClientMessage::ClientAuthoritativeDataUpdate { struct_image: msg }, 165, HOST, t0);
+        assert_eq!(b.run.as_ref().unwrap().list_slice, Some(26));
+        // When the teleport finishes, slice set 26 remains active and /6/1 stays listed.
+        b.teleport_finished(26, t0 + Duration::from_secs(1));
+        assert_eq!(b.run.as_ref().unwrap().list_slice, Some(26));
+        assert!(b.rows.is_listed(&RowKey { group: CINE, kind: 6, index: 1 }));
     }
 }

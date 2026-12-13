@@ -839,6 +839,14 @@ fn apply_equip(profile: &mut [u8], instance: u64) -> anyhow::Result<String> {
     let at = EQUIPPED + 8 * index;
     let old = u64::from_le_bytes(profile[at..at + 8].try_into().unwrap());
     profile[at..at + 8].copy_from_slice(&instance.to_le_bytes());
+    if crate::vendors::purchase::slot_unlock_enabled() {
+        if let Some((sub, _)) = crate::vendors::purchase::weapon_slot_sub(ordinal) {
+            let cat = crate::progression::layout::COMPLETIONS + usize::from(sub);
+            if profile.get(cat).copied() == Some(0) {
+                profile[cat] = 2;
+            }
+        }
+    }
     Ok(format!("{instance:#x} (slot {slot}, bucket {ordinal:#x}) equipped at index {index}, replacing {old:#x}"))
 }
 

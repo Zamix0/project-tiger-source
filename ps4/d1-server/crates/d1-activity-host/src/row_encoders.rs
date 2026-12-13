@@ -1191,13 +1191,16 @@ fn image_with_cinematic(image: &mut [u8], counter: u32, playing: bool, ctx: Enco
     image.to_vec()
 }
 
-/// A cinematic value with no object and no filter (`+0xC` none ref, `+0x14 = -1` bypass), the
-/// shape the cinematic-start note found reaches start.
+/// A cinematic value with no object and no filter (`+0xC` none ref, `+0x14 = -1` bypass),
+/// binding the default local player SOID at `+0x9C`/`+0xA0` (`cinematic_start.rs`) so cinematics
+/// without a fixture initial payload (e.g. `0x992bb471/0x6/2` Resurrection) have a valid cast.
 fn cinematic_default() -> Vec<u8> {
     let mut b = vec![0u8; 0xD4];
     put_u32(&mut b, 4, 1);
     put_ref(&mut b, 0xC, None);
     b[0x14] = 0xFF;
+    put_u32(&mut b, 0x9C, 1);
+    b[0xA0..0xA8].copy_from_slice(&0xD100_0000_0000_0201u64.to_le_bytes());
     b
 }
 
@@ -1357,6 +1360,8 @@ mod tests {
         let play = e.encode(key, "cinematic", &json!({"playing": {"startedAt": 9000}}), None, CTX, &no_map);
         assert_eq!(&image(&play)[0..9], [199, 0, 0, 0, 2, 0, 0, 0, 1], "start = stamp - 1, counter 2, playing");
         assert_eq!(&image(&play)[0xC..0x15], [0xC5, 0x9D, 0x1C, 0x81, 0xFF, 0, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(&image(&play)[0x9C..0xA0], &1u32.to_le_bytes());
+        assert_eq!(&image(&play)[0xA0..0xA8], &0xD100_0000_0000_0201u64.to_le_bytes());
         let done = e.encode(key, "cinematic", &json!({}), None, CTX, &no_map);
         assert_eq!(&image(&done)[0..9], [0, 0, 0, 0, 3, 0, 0, 0, 0]);
         // A served image's own counter is where a row starts.

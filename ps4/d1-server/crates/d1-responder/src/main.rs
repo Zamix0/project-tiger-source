@@ -1102,6 +1102,25 @@ async fn deliver_pushes(
                             *server_seq += 1;
                             player_store::note_profile_delivered(
                                 &payload, item.as_ref().map(|(s, e)| (*s, e.as_slice())));
+                            for (peer_key, peer_payload) in player_store::sync_peer_weapons() {
+                                if let Some(&(_, instance)) = ROSTER_INSTANCE_TYPES.iter().find(|&&(k, _)| k == (0, 1)) {
+                                    let mut body = d1_bap::queuez_family_header_versioned(0, acct, 1, next_loadout_version(0), d1_bap::QUEUEZ_FLAG_DELTA);
+                                    body.extend_from_slice(&instance.to_be_bytes());
+                                    body.extend_from_slice(&peer_key.to_be_bytes());
+                                    body.extend_from_slice(&(peer_payload.len() as u32).to_be_bytes());
+                                    body.extend_from_slice(&peer_payload);
+                                    if let Ok(push) = conv.push_with_sequence(d1_bap::TYPE_QUEUEZ_OBJECT, *server_seq, &body) {
+                                        let sn = nonces.peek(d1_bap::Direction::ServerToClient);
+                                        if let Ok(f) = d1_bap::seal_channel_frame(key, sn, &push) {
+                                            nonces.advance(d1_bap::Direction::ServerToClient);
+                                            if sock.write_all(&f).await.is_ok() {
+                                                warn!("      ⭐⭐ PEER WEAPONS: family 0 peer-card delta ({}B), seq {server_seq}", body.len());
+                                                *server_seq += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -4384,6 +4403,14 @@ async fn main() -> Result<()> {
                                                                                 }
                                                                                 Err(e) => warn!("      [conv] ⛔ investment {id} push REFUSED by the push accept-set: {e}"),
                                                                             }
+                                                                            if id == 801 || id == 802 {
+                                                                                std::thread::spawn(move || {
+                                                                                    match player_store::rebuild_equipped_perks_and_queue_push() {
+                                                                                        Ok(what) => warn!("      ⭐⭐ PERKS REBUILT ({id}): {what}"),
+                                                                                        Err(e) => warn!("      ⛔ perks rebuild ({id}) skipped: {e:#}"),
+                                                                                    }
+                                                                                });
+                                                                            }
                                                                         }
                                                                         Some(d1_bap::investment_message_response_with_body(i.sequence, id, st, &served.reply))
                                                                     } else {
@@ -4962,6 +4989,17 @@ async fn main() -> Result<()> {
                                                                             let mut f = d1_bap::reply_header(
                                                                                 TYPE_GET_ACTIVITY_HOST_PROXY_RESPONSE, i.sequence);
                                                                             f.extend_from_slice(&body);
+                                                                            // Push live equipped perks (f0t1 + character) after the client spawns into
+                                                                            // Patrol/Mission/Strike so weapon/armor/artifact perks activate without needing an 802 toggle.
+                                                                            std::thread::spawn(|| {
+                                                                                for delay in [12u64, 12u64] {
+                                                                                    std::thread::sleep(std::time::Duration::from_secs(delay));
+                                                                                    match player_store::rebuild_equipped_perks_and_queue_push() {
+                                                                                        Ok(what) => warn!("      ⭐⭐ ACTIVITY JOIN PERKS PUSH: {what}"),
+                                                                                        Err(e) => warn!("      ⛔ activity join perks push skipped: {e:#}"),
+                                                                                    }
+                                                                                }
+                                                                            });
                                                                             Some(f)
                                                                         }
                                                                         Err(e) => {

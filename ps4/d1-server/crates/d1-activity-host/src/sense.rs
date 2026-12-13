@@ -17,7 +17,7 @@
 //! payloads without waiting and drains the counts on its next frame, which keeps the heartbeat and
 //! the codec worker off this path.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError};
 
 /// The squad sense B image (kind 1 in the Divide's group `0x9243DFFB`).
@@ -62,7 +62,13 @@ pub fn squad_counts(frame: &d1_oracle::sensor_sense::SenseFrame) -> Vec<SquadCou
         .entries
         .iter()
         .filter(|e| e.tag == SQUAD_B_TAG && e.name.kind == 1 && e.name.index >= 0)
-        .filter(|e| e.changed_offsets.iter().any(|o| (LIVE_COUNT_AT..LIVE_COUNT_AT + 4).contains(o)))
+        .filter(|e| {
+            let count_changed = e.changed_offsets.iter().any(|o| (LIVE_COUNT_AT..LIVE_COUNT_AT + 4).contains(o));
+            let cleared_state = e.changed_offsets.iter().any(|o| (0x19..=0x1A).contains(o))
+                && e.image.get(0x19) == Some(&1)
+                && e.image.get(LIVE_COUNT_AT..LIVE_COUNT_AT + 4) == Some(&0i32.to_le_bytes()[..]);
+            count_changed || cleared_state
+        })
         .filter_map(|e| {
             let b = e.image.get(LIVE_COUNT_AT..LIVE_COUNT_AT + 4)?;
             Some(SquadCount {
@@ -161,6 +167,136 @@ pub fn failure_report(error: &str, payload: &[u8]) -> String {
     format!("{error} [udt 6 payload, {} bytes: {hex}{more}]", payload.len())
 }
 
+/// Hybrid udt 6 decoder: native RSAT (`d1-rsat`) first, dynamically registering any statically
+/// unsupported kind-`0x22` descriptor tag in a per-tag `d1_oracle::ObjectOracle` fallback.
+/// Real wire/runtime errors fail closed without fallback.
+struct HybridSenseCodec {
+    rsat: &'static d1_rsat::Schemas,
+    oracles: HashMap<u32, (BTreeSet<u32>, d1_oracle::ObjectOracle)>,
+}
+
+impl HybridSenseCodec {
+    fn new(rsat: &'static d1_rsat::Schemas) -> Self {
+        Self { rsat, oracles: HashMap::new() }
+    }
+
+    fn oracle_decode(
+        &mut self,
+        tag: u32,
+        extra_tag: Option<u32>,
+        payload: &[u8],
+        seed: &[u8],
+    ) -> d1_rsat::Result<d1_rsat::Decoded> {
+        let needs_rebuild = match self.oracles.get(&tag) {
+            None => true,
+            Some((types, _)) => extra_tag.is_some_and(|t| t != tag && !types.contains(&t)),
+        };
+        if needs_rebuild {
+            let mut types: BTreeSet<u32> = self
+                .oracles
+                .get(&tag)
+                .map(|(t, _)| t.clone())
+                .unwrap_or_else(|| d1_oracle::sensor::TYPED_VALUE_TYPES.iter().copied().collect());
+            if let Some(t) = extra_tag.filter(|&t| t != tag) {
+                types.insert(t);
+            }
+            let list: Vec<u32> = types.iter().copied().collect();
+            let oracle = d1_oracle::ObjectOracle::with_types(tag, &list)
+                .map_err(|e| d1_rsat::RsatError::Frame(e.to_string()))?;
+            self.oracles.insert(tag, (types, oracle));
+        }
+        let (_, oracle) = self.oracles.get_mut(&tag).unwrap();
+        let d = oracle
+            .decode_replicated(payload, seed)
+            .map_err(|e| d1_rsat::RsatError::Frame(e.to_string()))?;
+        Ok(d1_rsat::Decoded { tag: d.tag, bits: u64::from(d.bits), object: d.object })
+    }
+}
+
+impl d1_rsat::sensor_sense::SenseCodec for HybridSenseCodec {
+    fn name(&mut self, payload: &[u8]) -> d1_rsat::Result<d1_rsat::Decoded> {
+        d1_rsat::Decoder::new(self.rsat).decode(d1_rsat::sensor::TAG_NAME_REF, payload)
+    }
+
+    fn size(&mut self, tag: u32) -> d1_rsat::Result<usize> {
+        Ok(self.rsat.get(tag)?.struct_size as usize)
+    }
+
+    fn body(&mut self, tag: u32, payload: &[u8], seed: &[u8]) -> d1_rsat::Result<d1_rsat::Decoded> {
+        match d1_rsat::Decoder::new(self.rsat).decode_replicated(tag, payload, seed) {
+            Ok(d) => Ok(d),
+            Err(d1_rsat::RsatError::Unsupported { tag: missing_tag, what, .. }) => {
+                tracing::info!(
+                    "udt 6 native RSAT fallback for {tag:#010x} (unsupported {missing_tag:#010x}: {what}); using client codec"
+                );
+                self.oracle_decode(tag, Some(missing_tag), payload, seed)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn to_oracle_frame(f: d1_rsat::sensor_sense::SenseFrame) -> d1_oracle::sensor_sense::SenseFrame {
+    use d1_oracle::sensor_sense::{SenseEntry, SenseFrame, SenseName};
+    SenseFrame {
+        initial_flag: f.initial_flag,
+        generation: f.generation,
+        padding_bits: f.padding_bits,
+        entries: f
+            .entries
+            .into_iter()
+            .map(|e| SenseEntry {
+                name: SenseName { group: e.name.group, kind: e.name.kind, index: e.name.index },
+                tag: e.tag,
+                revision: e.revision,
+                body_bits: e.body_bits,
+                reused_observation: e.reused_observation,
+                changed_offsets: e.changed_offsets,
+                image: e.image,
+            })
+            .collect(),
+    }
+}
+
+enum WorkerDecoder {
+    Native {
+        schemas: HashMap<u8, u32>,
+        codec: HybridSenseCodec,
+        observations: d1_rsat::sensor_sense::Observations,
+    },
+    Oracle(d1_oracle::sensor_sense::SenseDecoder),
+}
+
+impl WorkerDecoder {
+    fn new(schemas: HashMap<u8, u32>) -> Result<Self, String> {
+        if let Ok(rsat) = d1_rsat::schemas() {
+            if rsat.cells.name == "later-56578"
+                && rsat.check_decode(d1_rsat::sensor::TAG_NAME_REF).is_ok()
+            {
+                return Ok(Self::Native {
+                    schemas,
+                    codec: HybridSenseCodec::new(rsat),
+                    observations: d1_rsat::sensor_sense::Observations::default(),
+                });
+            }
+        }
+        d1_oracle::sensor_sense::SenseDecoder::new(schemas)
+            .map(Self::Oracle)
+            .map_err(|e| e.to_string())
+    }
+
+    fn decode(&mut self, payload: &[u8]) -> Result<d1_oracle::sensor_sense::SenseFrame, String> {
+        match self {
+            Self::Native { schemas, codec, observations } => {
+                d1_rsat::sensor_sense::decode_frame_with(payload, schemas, codec, observations)
+                    .map(to_oracle_frame)
+                    .map_err(|e| e.to_string())
+            }
+            Self::Oracle(d) => d.decode(payload).map_err(|e| e.to_string()),
+        }
+    }
+}
+
 /// Bounded, connection-owned decoder. No global baselines or result receiver.
 /// On a lost/refused delta, fail closed until the next connection/world epoch. Reconstructing
 /// a decoder from later deltas would invent a baseline. Dropping this object closes its queues.
@@ -182,16 +318,16 @@ impl SenseWorker {
         let (tx, rx) = sync_channel::<Vec<u8>>(32);
         let (otx, out) = sync_channel(32);
         std::thread::Builder::new().name("d1-ah-sense".into()).spawn(move || {
-            let mut decoder = match d1_oracle::sensor_sense::SenseDecoder::new(schemas) {
+            let mut decoder = match WorkerDecoder::new(schemas) {
                 Ok(d) => d,
-                Err(e) => { let _ = otx.send(Err(e.to_string())); return; }
+                Err(e) => { let _ = otx.send(Err(e)); return; }
             };
             while let Ok(payload) = rx.recv() {
                 let update = decoder.decode(&payload).map(|frame| SenseUpdate {
                     epoch, generation: frame.generation, counts: squad_counts(&frame).into_iter().chain(player_monitor_counts(&frame)).collect(),
                     squads: crate::script_bridge::squad_sense(&frame),
                     player_rows: crate::script_bridge::player_row_senses(&frame),
-                }).map_err(|e| failure_report(&e.to_string(), &payload));
+                }).map_err(|e| failure_report(&e, &payload));
                 let failed = update.is_err();
                 if otx.send(update).is_err() || failed { return; }
             }

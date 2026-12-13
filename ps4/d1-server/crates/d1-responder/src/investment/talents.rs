@@ -152,7 +152,11 @@ pub fn change_step(s: &mut Snapshot, item: u64, node: i8) -> Result<String, Refu
     if e[at] > 0 {
         return Err(Refusal::new(Status::NotAvailable, format!("node {} is already selected", n.index)));
     }
-    let Some(byte) = kept.remove(&n.index.to_string()).and_then(|v| v.as_u64()) else {
+    let byte = if let Some(b) = kept.remove(&n.index.to_string()).and_then(|v| v.as_u64()) {
+        b
+    } else if grid_state(&e, t.grid).level().unwrap_or(0) >= n.grid_level {
+        1
+    } else {
         return Err(Refusal::new(Status::NotAvailable, format!("node {} was never activated (801 first)", n.index)));
     };
     for &x in &n.exclusive_with {

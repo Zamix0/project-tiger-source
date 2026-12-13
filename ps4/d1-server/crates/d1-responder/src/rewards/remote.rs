@@ -341,11 +341,28 @@ impl ClientIndex for ResponderIndex {
     fn progression_ordinal(&self, progression: u32) -> Option<u16> {
         crate::content::progression_index(progression)
     }
-    fn grid_index(&self, _: u32) -> Option<u16> {
-        None
+    fn grid_index(&self, grid: u32) -> Option<u16> {
+        crate::content::grid_index(grid)
     }
-    fn level_for_primary(&self, _: u32, _: u32) -> Option<i32> {
-        None
+    fn level_for_primary(&self, item_hash: u32, primary: u32) -> Option<i32> {
+        if primary == 0 {
+            return None;
+        }
+        let stat_hash = super::tables::tables()
+            .items
+            .get(&item_hash)
+            .map(|d| d.primary_stat)
+            .unwrap_or(0);
+        let curve = crate::content::stat_curves()
+            .iter()
+            .find(|c| c.hash == stat_hash)
+            .or_else(|| crate::content::stat_curves().first())?;
+        (0..=60i32).min_by_key(|&lvl| {
+            curve
+                .primary(lvl, 0)
+                .map(|v| v.abs_diff(primary))
+                .unwrap_or(u32::MAX)
+        })
     }
     fn stat_position(&self, _: u32, _: u32) -> Option<usize> {
         None
@@ -611,7 +628,7 @@ pub fn execute_with(store: &mut dyn PlayerStore, cmd: &GrantCommand, index: &dyn
         a.element_template = template.map(<[u8]>::to_vec);
         restore_overlay(&mut a, own, &kept);
         a.deliver_kept_stacks();
-        let g = match &cmd.item {
+        let mut g = match &cmd.item {
             Some(NamedItem::Hash(h)) => super::loot::grant_item(&mut a, own, *h, cmd.seed)?,
             Some(NamedItem::List(items)) => place_items(&mut a, own, items, cmd.outcome == GrantOutcome::Completed, cmd.seed),
             Some(NamedItem::TutorialSpecial) => {
@@ -621,6 +638,27 @@ pub fn execute_with(store: &mut dyn PlayerStore, cmd: &GrantCommand, index: &dyn
             }
             None => super::grant_activity_rewards(&mut a, own, cmd.activity_hash, &outcome)?,
         };
+        const ARCADIA_CLASS_JUMPSHIP: u32 = 2390487995;
+        const ARCADIA_CLASS_JUMPSHIP_CI: u16 = 3518;
+        if cmd.item.is_none() && cmd.activity_hash == 0x6e0dae89 && outcome.completed {
+            let has_ship = a.store.items().iter().any(|it| {
+                it.element.len() >= 0x26
+                    && u16::from_le_bytes([it.element[0x24], it.element[0x25]])
+                        == ARCADIA_CLASS_JUMPSHIP_CI
+            }) || a
+                .overlay
+                .instances
+                .values()
+                .any(|inst| inst.item_hash == ARCADIA_CLASS_JUMPSHIP);
+            if !has_ship {
+                if let Ok(ship) =
+                    super::loot::grant_item(&mut a, own, ARCADIA_CLASS_JUMPSHIP, cmd.seed)
+                {
+                    g.items.extend(ship.items);
+                    g.rules.extend(ship.rules);
+                }
+            }
+        }
         a.finish(&format!("rewards: {line}"))?;
         (g, a.notes.clone(), overlay_attributes(&a, own), a.delivered.clone())
     };

@@ -12,6 +12,9 @@ struct Indices {
     by_hash: BTreeMap<u32, u16>,
     progressions: BTreeMap<u32, u16>,
     grids: BTreeMap<u32, u16>,
+    /// `(content_index, class) -> (arrangement, weapon_object, equip_slot)` from
+    /// `item-art-arrangement.tsv`.
+    art: BTreeMap<(u16, u8), (u16, u16, u8)>,
 }
 
 fn indices() -> &'static Indices {
@@ -22,6 +25,7 @@ fn indices() -> &'static Indices {
             by_hash: BTreeMap::new(),
             progressions: BTreeMap::new(),
             grids: BTreeMap::new(),
+            art: BTreeMap::new(),
         };
         for l in include_str!("../../../../fixtures/56578/items/item-content-index.tsv")
             .lines()
@@ -53,6 +57,25 @@ fn indices() -> &'static Indices {
             assert_ne!(i, u16::MAX, "reserved absent grid index");
             assert!(t.grids.insert(h.parse().expect("exported talent-grid hash"), i).is_none());
         }
+        for l in include_str!("../../../../fixtures/56578/items/item-art-arrangement.tsv")
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.starts_with("content_index") && !l.is_empty())
+        {
+            let f: Vec<_> = l.split('\t').collect();
+            if f.len() < 9 {
+                continue;
+            }
+            let (Ok(ci), Ok(cls), Ok(arr), Ok(slot), Ok(wobj)) = (
+                f[0].parse::<u16>(),
+                f[3].parse::<u8>(),
+                f[4].parse::<u16>(),
+                f[5].parse::<u8>(),
+                f[8].parse::<u16>(),
+            ) else {
+                continue;
+            };
+            t.art.insert((ci, cls), (arr, wobj, slot));
+        }
         t
     })
 }
@@ -68,6 +91,10 @@ pub fn progression_index(hash: u32) -> Option<u16> {
 }
 pub fn grid_index(hash: u32) -> Option<u16> {
     indices().grids.get(&hash).copied()
+}
+/// `(arrangement, weapon_object, equip_slot)` for a staged/tutorial item (`class` 0..=2).
+pub fn art_for_content(content: u16, class: u8) -> Option<(u16, u16, u8)> {
+    indices().art.get(&(content, class)).copied()
 }
 
 /// Where the client keeps items, by content index: the client bucket ordinal (`BUCKETS` in
@@ -321,5 +348,9 @@ mod tests {
         let attack = stat_curves().iter().find(|c| c.hash == 368428387).unwrap();
         assert_eq!(attack.primary(40, 0), Some(200));
         assert_eq!(attack.primary(40, 10), Some(210));
+        assert_eq!(art_for_content(3598, 0), Some((2364, 19, 6)));
+        assert_eq!(art_for_content(3605, 0), Some((2371, 10, 7)));
+        assert_eq!(art_for_content(3606, 1), Some((2372, 13, 7)));
+        assert_eq!(art_for_content(3599, 2), Some((2365, 11, 7)));
     }
 }

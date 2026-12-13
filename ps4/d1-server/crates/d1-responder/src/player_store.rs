@@ -2264,7 +2264,7 @@ pub fn grant_equipment(grant_peer: &[u8]) -> anyhow::Result<(Vec<u8>, Vec<u8>)> 
     write_peer_level(&mut peer_obj, store_level(&s), store_gear_light(&s));
     peer_obj[PEER_EQUIPMENT_AT..PEER_EQUIPMENT_AT + EQUIPMENT_BYTES].copy_from_slice(&list);
     let mut char_obj = decoded(&oracle, CARD_TAG, &character)?;
-    write_card_level(&mut char_obj, store_level(&s));
+    write_card_level(&mut char_obj, store_level(&s), store_gear_light(&s));
     char_obj
         .get_mut(CHARACTER_EQUIPMENT_AT..CHARACTER_EQUIPMENT_AT + EQUIPMENT_BYTES)
         .ok_or_else(|| anyhow::anyhow!("the character object is short"))?
@@ -2531,9 +2531,12 @@ pub const VEHICLE_ENTRY: usize = 10;
 /// types, ~39 KB: 0x80A88DA6, ...DA3, 0x80A7F86B, 0x80A7E1E6, 0x80A6A008, 0x80A6A005, 0x80A88D92), named
 /// by the non-weapon record families (e.g. 128, 131, 136-148 -> 0x80A88DA6): the vehicle objects.
 pub fn keep_vehicle_without_object(entry: &mut [u8], index: usize, weapon_object: u16) {
-    if index == VEHICLE_ENTRY && weapon_object == 0xFFFF {
-        let object = std::env::var("D1_VEHICLE_OBJECT").ok().and_then(|v| v.trim().parse::<u16>().ok()).unwrap_or(0xFFFF);
-        entry[0x0A..0x0C].copy_from_slice(&object.to_le_bytes());
+    if index == VEHICLE_ENTRY {
+        if let Some(object) = std::env::var("D1_VEHICLE_OBJECT").ok().and_then(|v| v.trim().parse::<u16>().ok()) {
+            entry[0x0A..0x0C].copy_from_slice(&object.to_le_bytes());
+        } else if weapon_object == 0xFFFF {
+            entry[0x0A..0x0C].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        }
     }
 }
 
@@ -2743,16 +2746,16 @@ fn character_or_derived(s: &Store, oracle: &str) -> anyhow::Result<(Vec<u8>, boo
     let soid = s.character_soid();
     anyhow::ensure!(soid != 0, "no stored character object, and no store character to derive one for");
     let cards: Vec<(String, Vec<u8>)> = s.chr().roster.iter().map(|c| (c.name.clone(), c.payload.clone())).collect();
-    select_card_from_cards(oracle, soid, &cards, store_level(s))
+    select_card_from_cards(oracle, soid, &cards, store_level(s), store_gear_light(s))
         .map(|c| (c, false))
         .ok_or_else(|| anyhow::anyhow!("no stored character object, and none derived from the f0t1 card"))
 }
 
-/// The character object's level (u32 at +0x68, f32 at +0x70, as [`set_card_level`] writes it).
-fn write_card_level(char_obj: &mut [u8], level: Option<u32>) {
+/// The character object's level (u32 at +0x68, effective rating f32 at +0x70).
+fn write_card_level(char_obj: &mut [u8], level: Option<u32>, light: Option<u32>) {
     if let (Some(l), Some(w)) = (level, char_obj.get_mut(0x68..0x74)) {
         w[..4].copy_from_slice(&l.to_le_bytes());
-        w[8..12].copy_from_slice(&(l as f32).to_le_bytes());
+        w[8..12].copy_from_slice(&effective_rating(l, light).to_le_bytes());
     }
 }
 
@@ -2834,7 +2837,7 @@ pub fn follow_equip(instance: u64, content: u16, index: usize) -> anyhow::Result
     let (level, light) = m.lock().ok().map(|s| (store_level(&s), store_gear_light(&s))).unwrap_or((None, None));
     write_peer_level(&mut peer_obj, level, light);
     let mut char_obj = decoded(&oracle, CARD_TAG, &character)?;
-    write_card_level(&mut char_obj, level);
+    write_card_level(&mut char_obj, level, light);
     let p = PEER_EQUIPMENT_AT + 64 * index;
     let c = CHARACTER_EQUIPMENT_AT + 64 * index;
     anyhow::ensure!(peer_obj.len() >= p + 64 && char_obj.len() >= c + 64, "the stored objects are short");
@@ -2849,19 +2852,27 @@ pub fn follow_equip(instance: u64, content: u16, index: usize) -> anyhow::Result
         write_entry_dyes(&mut char_obj[c..c + 64], d);
     }
     let mut table_note = String::new();
-    // A subclass: its abilities (the peer view's rows and perks) come from its grid's active nodes,
-    // rebuilt by the talent tool in its no-change mode (node -1); without it the old subclass's
-    // abilities stayed (item manager, 14 Nov).
-    if index == 0 {
-        match subclass_abilities_for(&element, &peer_obj) {
-            Ok(rebuilt) => {
-                let rows = 0x40..0x194; // 5 rows x 68 B (d1-character-fixup.py PEER_ROWS, ROW_SIZE)
-                let perks = 0x798..0x7D8;
-                peer_obj[rows.clone()].copy_from_slice(&rebuilt[rows]);
-                peer_obj[perks.clone()].copy_from_slice(&rebuilt[perks]);
-                table_note = ", its abilities".into();
+    // Rebuild subclass ability rows (+0x40..+0x194) and all active sandbox perks (+0x798..+0x7D8)
+    // across subclass + equipped weapons + artifact + armor + ghost so weapon/armor/subclass perks
+    // actually take effect in combat.
+    if matches!(index, 0..=8 | 11 | 16) {
+        let rebuilt_res = m.lock().ok().map(|s| rebuild_equipped_perks_into(&s, &mut peer_obj, Some(&mut char_obj)));
+        match rebuilt_res {
+            Some(Ok(n)) => table_note.push_str(&format!(", {n} active perks")),
+            Some(Err(e)) if index == 0 => {
+                match subclass_abilities_for(&element, &peer_obj) {
+                    Ok(rebuilt) => {
+                        let rows = 0x40..0x194;
+                        let perks = 0x798..0x7D8;
+                        peer_obj[rows.clone()].copy_from_slice(&rebuilt[rows]);
+                        peer_obj[perks.clone()].copy_from_slice(&rebuilt[perks]);
+                        table_note = ", its abilities".into();
+                    }
+                    Err(e2) => tracing::warn!("      ⛔ equip: perks/abilities not rebuilt ({e:#}; fallback: {e2:#})"),
+                }
             }
-            Err(e) => tracing::warn!("      ⛔ equip: subclass abilities not rebuilt ({e:#})"),
+            Some(Err(e)) => tracing::warn!("      ⛔ equip: perks not rebuilt ({e:#})"),
+            None => {}
         }
     }
     if let Some(slot) = index.checked_sub(6).filter(|s| *s < 3) {
@@ -2897,6 +2908,239 @@ pub fn follow_equip(instance: u64, content: u16, index: usize) -> anyhow::Result
     }
     *loadout_pushes().lock().map_err(|_| anyhow::anyhow!("poisoned"))? = Some((peer, key, character));
     Ok(format!("entry {index}: content {content}, arrangement {arrangement}, weapon object {weapon_object}{table_note}; peer card and character queued"))
+}
+
+/// Collect active ability rows (from equipped subclass) and up to 32 sandbox perk indices
+/// (from subclass + equipped weapons + artifact + armor + ghost) via `D1_REBUILD_PERKS_TOOL`,
+/// writing them into `peer_obj` (+0x40..+0x194, +0x798..+0x7D8) and optionally `char_obj` (+0x38 shift).
+pub fn rebuild_equipped_perks_into(
+    s: &Store,
+    peer_obj: &mut [u8],
+    char_obj: Option<&mut [u8]>,
+) -> anyhow::Result<usize> {
+    let tool = std::env::var("D1_REBUILD_PERKS_TOOL")
+        .or_else(|_| {
+            std::env::var("D1_TALENT_NODE_TOOL").map(|p| {
+                std::path::Path::new(&p)
+                    .with_file_name("rebuild_perks.py")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        })
+        .map_err(|_| anyhow::anyhow!("D1_REBUILD_PERKS_TOOL is unset"))?;
+    let python = std::env::var("D1_PYTHON").unwrap_or_else(|_| "python".into());
+    let profile = s
+        .chr()
+        .profile_object
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("no decoded profile_object"))?;
+    let items = &s.chr().items;
+
+    let decode_equipped = |eq_idx: usize| -> Option<Vec<u8>> {
+        let at = crate::progression::layout::EQUIPPED + 8 * eq_idx;
+        let soid = u64::from_le_bytes(profile.get(at..at + 8)?.try_into().ok()?);
+        if soid == 0 {
+            return None;
+        }
+        let wire = &items.iter().find(|i| i.soid == soid)?.element;
+        let el = if wire.len() == 184 {
+            wire.clone()
+        } else {
+            d1_rsat::decode(ITEM_ELEMENT_TAG, wire).ok()?.object
+        };
+        if el.len() < 0x86 {
+            return None;
+        }
+        Some(el)
+    };
+
+    let grid_spec = |eq_idx: usize| -> Option<String> {
+        let el = decode_equipped(eq_idx)?;
+        let grid = u16::from_le_bytes(el[0x58..0x5A].try_into().ok()?);
+        if grid == 0xFFFF {
+            return None;
+        }
+        let active: Vec<String> = (0..36usize)
+            .filter(|&i| el[0x5A + i] > 0)
+            .map(|i| i.to_string())
+            .collect();
+        if active.is_empty() {
+            return None;
+        }
+        Some(format!("{grid}:{}", active.join(",")))
+    };
+
+    let stat_spec = |eq_idx: usize| -> Option<String> {
+        let el = decode_equipped(eq_idx)?;
+        let grid = u16::from_le_bytes(el[0x58..0x5A].try_into().ok()?);
+        let active: Vec<String> = (0..36usize)
+            .filter(|&i| el[0x5A + i] > 0)
+            .map(|i| i.to_string())
+            .collect();
+        let roll_hex: String = el[0x7E..0x86].iter().map(|b| format!("{b:02x}")).collect();
+        let level = i32::from_le_bytes(el[0x18..0x1C].try_into().ok()?);
+        let curve_off = i16::from_le_bytes(el[0x20..0x22].try_into().ok()?);
+        Some(format!("{eq_idx}:{grid}:{}:{roll_hex}:{level}:{curve_off}", active.join(",")))
+    };
+
+    let mut cmd = std::process::Command::new(&python);
+    cmd.arg("-I").arg(&tool);
+    if let Some(sub) = grid_spec(0) {
+        cmd.arg("--subclass").arg(sub);
+    }
+    if let Some(p) = grid_spec(6) {
+        cmd.arg("--primary").arg(p);
+    }
+    if let Some(sp) = grid_spec(7) {
+        cmd.arg("--special").arg(sp);
+    }
+    if let Some(hv) = grid_spec(8) {
+        cmd.arg("--heavy").arg(hv);
+    }
+    // Character-level gear perks & armor stats: Artifact (16), Armor (1..=5), Ghost (11)
+    for eq_idx in [16usize, 1, 2, 3, 4, 5, 11] {
+        if let Some(spec) = grid_spec(eq_idx) {
+            cmd.arg("--item").arg(spec);
+        }
+        if let Some(ss) = stat_spec(eq_idx) {
+            cmd.arg("--stat-item").arg(ss);
+        }
+    }
+    let out = cmd.output()?;
+    anyhow::ensure!(
+        out.status.success(),
+        "rebuild_perks failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let result: Value = text
+        .lines()
+        .rev()
+        .find_map(|l| serde_json::from_str(l.trim()).ok())
+        .ok_or_else(|| anyhow::anyhow!("rebuild_perks printed no JSON"))?;
+    anyhow::ensure!(result["ok"].as_bool() == Some(true), "rebuild_perks returned !ok");
+
+    if let Some(slots) = result["slots"].as_array() {
+        for slot in slots {
+            let idx = slot["slot"].as_u64().unwrap_or(99) as usize;
+            if idx >= 5 {
+                continue;
+            }
+            let at = 0x40 + 68 * idx;
+            if peer_obj.len() < at + 68 {
+                continue;
+            }
+            peer_obj[at] = slot["row"].as_u64().unwrap_or(0) as u8;
+            let opts = slot["options"].as_array();
+            for k in 0..16usize {
+                let val: u32 = opts
+                    .and_then(|a| a.get(k))
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                    .unwrap_or(0);
+                peer_obj[at + 4 + 4 * k..at + 8 + 4 * k].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+    }
+
+    let mut write_perk_slice = |key: &str, offset: usize, cap: usize| -> usize {
+        let arr = result[key].as_array();
+        let mut n = 0usize;
+        if peer_obj.len() >= offset + 2 * cap {
+            for k in 0..cap {
+                let p: u16 = arr
+                    .and_then(|a| a.get(k))
+                    .and_then(|v| v.as_u64())
+                    .map(|v| {
+                        n += 1;
+                        v as u16
+                    })
+                    .unwrap_or(256);
+                peer_obj[offset + 2 * k..offset + 2 * k + 2].copy_from_slice(&p.to_le_bytes());
+            }
+        }
+        n
+    };
+
+    let mut count = 0usize;
+    count += write_perk_slice("char_perks", 0x798, 32);    // 0x798..0x7D8: character/subclass/armor perks
+    count += write_perk_slice("primary_perks", 0x7D8, 16); // 0x7D8..0x7F8: primary weapon perks
+    count += write_perk_slice("special_perks", 0x7F8, 16); // 0x7F8..0x818: special weapon perks
+    count += write_perk_slice("heavy_perks", 0x818, 16);   // 0x818..0x838: heavy weapon perks
+
+    // Update live derived armor stats (Defense=1, Intellect=5, Discipline=6, Strength=7) in f0t1 +0x838.
+    if let Some(stats_obj) = result["char_stats"].as_object() {
+        if peer_obj.len() >= 0x8B8 {
+            for (k_str, v_val) in stats_obj {
+                let Ok(stat_key) = k_str.parse::<u8>() else { continue };
+                let Some(val) = v_val.as_u64() else { continue };
+                let slot = (0..16usize)
+                    .find(|&i| peer_obj[0x838 + 8 * i] == stat_key)
+                    .or_else(|| (0..16usize).find(|&i| peer_obj[0x838 + 8 * i] == 0xFF));
+                if let Some(i) = slot {
+                    let off = 0x838 + 8 * i;
+                    peer_obj[off] = stat_key;
+                    peer_obj[off + 1..off + 4].fill(0);
+                    peer_obj[off + 4..off + 8].copy_from_slice(&(val as u32).to_le_bytes());
+                }
+            }
+        }
+    }
+
+    if let Some(co) = char_obj {
+        let shift = CHARACTER_EQUIPMENT_AT - PEER_EQUIPMENT_AT;
+        if peer_obj.len() >= 0x8B8 && co.len() >= 0x8B8 + shift {
+            co[0x40 + shift..0x194 + shift].copy_from_slice(&peer_obj[0x40..0x194]);
+            co[0x798 + shift..0x8B8 + shift].copy_from_slice(&peer_obj[0x798..0x8B8]);
+        } else if peer_obj.len() >= 0x838 && co.len() >= 0x838 + shift {
+            co[0x40 + shift..0x194 + shift].copy_from_slice(&peer_obj[0x40..0x194]);
+            co[0x798 + shift..0x838 + shift].copy_from_slice(&peer_obj[0x798..0x838]);
+        }
+    }
+    Ok(count)
+}
+
+/// Rebuild active perks & subclass ability rows in `f0t1` + `character` from the store's currently
+/// equipped items, save them, and queue a loadout push so live weapon/subclass perk switches take
+/// effect in combat.
+pub fn rebuild_equipped_perks_and_queue_push() -> anyhow::Result<String> {
+    let m = global().ok_or_else(|| anyhow::anyhow!("no store"))?;
+    let oracle = crate::vendor::oracle_path();
+    let (peer_at, key, peer, character, stored, count) = {
+        let s = m.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        let (peer_at, key, peer_bytes) = s
+            .chr()
+            .roster
+            .iter()
+            .enumerate()
+            .find_map(|(i, c)| {
+                let hex = c.name.strip_prefix("f0t1-")?.strip_suffix(".bin")?;
+                let key = u64::from_str_radix(hex, 16).ok()?;
+                Some((i, key, c.payload.clone()))
+            })
+            .ok_or_else(|| anyhow::anyhow!("no f0t1 peer card in store"))?;
+        let (char_bytes, stored) = character_or_derived(&s, &oracle)?;
+        let mut peer_obj = decoded(&oracle, PEER_TAG, &peer_bytes)?;
+        let mut char_obj = decoded(&oracle, CARD_TAG, &char_bytes)?;
+        let count = rebuild_equipped_perks_into(&s, &mut peer_obj, Some(&mut char_obj))?;
+        let peer_enc = crate::vendor::encode(&oracle, PEER_TAG, &peer_obj, &crate::vendor::unique_name("perks"))?.0;
+        let char_enc = crate::vendor::encode(&oracle, CARD_TAG, &char_obj, &crate::vendor::unique_name("perks"))?.0;
+        remember_decoded(PEER_TAG, &peer_enc, &peer_obj);
+        remember_decoded(CARD_TAG, &char_enc, &char_obj);
+        (peer_at, key, peer_enc, char_enc, stored, count)
+    };
+    {
+        let mut s = m.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        s.chr_mut().roster[peer_at].payload = peer.clone();
+        if stored {
+            s.chr_mut().character = Some(character.clone());
+        }
+        s.save("rebuilt active perks in peer view")?;
+    }
+    if let Ok(mut slot) = loadout_pushes().lock() {
+        *slot = Some((peer, key, character));
+    }
+    Ok(format!("{count} active sandbox perks pushed to peer view"))
 }
 
 /// The peer view (decoded) with the abilities of `element`'s grid and active nodes: the talent tool
@@ -3668,6 +3912,9 @@ const PEER_EQUIPMENT_AT: usize = PEER_BLOCK + (0x250 - 0x68);
 const PEER_EQUIPMENT_STRIDE: usize = 64;
 const PEER_ELEMENT_SOID: usize = 0;
 const PEER_ELEMENT_CONTENT: usize = 8;
+const PEER_ELEMENT_WEAPON_OBJ: usize = 0x0A;
+const PEER_ELEMENT_ART: usize = 0x0C;
+const WEAPON_EQUIP_INDICES: [usize; 3] = [6, 7, 8];
 
 fn emblem_slots() -> Option<std::ops::Range<u16>> {
     let info = crate::store::bucket(EMBLEM_BUCKET).filter(|i| i.scope == 0)?;
@@ -3750,6 +3997,142 @@ pub fn write_peer_emblem(card: &mut [u8], (soid, content): (u64, u16)) -> bool {
     element[PEER_ELEMENT_SOID..PEER_ELEMENT_SOID + 8].copy_from_slice(&soid.to_le_bytes());
     element[PEER_ELEMENT_CONTENT..PEER_ELEMENT_CONTENT + 2].copy_from_slice(&content.to_le_bytes());
     true
+}
+
+/// Write a weapon (`equip_index` in `6..=8`) into a decoded `0x808017FD` peer view's equipment array.
+pub fn write_peer_weapon(
+    card: &mut [u8],
+    equip_index: usize,
+    soid: u64,
+    content: u16,
+    weapon_object: u16,
+    art_arrangement: u16,
+) -> bool {
+    let at = PEER_EQUIPMENT_AT + PEER_EQUIPMENT_STRIDE * equip_index;
+    let Some(element) = card.get_mut(at..at + PEER_EQUIPMENT_STRIDE) else { return false };
+    element[PEER_ELEMENT_SOID..PEER_ELEMENT_SOID + 8].copy_from_slice(&soid.to_le_bytes());
+    element[PEER_ELEMENT_CONTENT..PEER_ELEMENT_CONTENT + 2].copy_from_slice(&content.to_le_bytes());
+    element[PEER_ELEMENT_WEAPON_OBJ..PEER_ELEMENT_WEAPON_OBJ + 2].copy_from_slice(&weapon_object.to_le_bytes());
+    element[PEER_ELEMENT_ART..PEER_ELEMENT_ART + 2].copy_from_slice(&art_arrangement.to_le_bytes());
+    true
+}
+
+fn read_peer_weapon(card: &[u8], equip_index: usize) -> Option<(u64, u16, u16, u16)> {
+    let at = PEER_EQUIPMENT_AT + PEER_EQUIPMENT_STRIDE * equip_index;
+    let e = card.get(at..at + PEER_EQUIPMENT_STRIDE)?;
+    Some((
+        u64::from_le_bytes(e[PEER_ELEMENT_SOID..PEER_ELEMENT_SOID + 8].try_into().ok()?),
+        u16::from_le_bytes(e[PEER_ELEMENT_CONTENT..PEER_ELEMENT_CONTENT + 2].try_into().ok()?),
+        u16::from_le_bytes(e[PEER_ELEMENT_WEAPON_OBJ..PEER_ELEMENT_WEAPON_OBJ + 2].try_into().ok()?),
+        u16::from_le_bytes(e[PEER_ELEMENT_ART..PEER_ELEMENT_ART + 2].try_into().ok()?),
+    ))
+}
+
+fn equipped_weapon_entries(profile: &[u8]) -> Vec<(usize, Option<(u64, u16)>)> {
+    WEAPON_EQUIP_INDICES
+        .into_iter()
+        .map(|idx| {
+            let at = layout::EQUIPPED + 8 * idx;
+            let soid = profile
+                .get(at..at + 8)
+                .and_then(|b| b.try_into().ok())
+                .map(u64::from_le_bytes)
+                .unwrap_or(0);
+            if soid == 0 {
+                return (idx, None);
+            }
+            let content = (0..PROFILE_SLOT_COUNT).find_map(|s| {
+                let e = crate::vendor::PROFILE_SLOTS + 32 * s as usize;
+                let entry = profile.get(e..e + 16)?;
+                let c = u16::from_le_bytes([entry[0], entry[1]]);
+                let id = u64::from_le_bytes(entry[8..16].try_into().ok()?);
+                (c != 0xFFFF && id == soid).then_some(c)
+            });
+            (idx, content.map(|c| (soid, c)))
+        })
+        .collect()
+}
+
+fn sync_peer_weapons_in_obj(obj: &mut [u8], profile: &[u8], class: u8) -> bool {
+    let mut changed = false;
+    for (idx, item) in equipped_weapon_entries(profile) {
+        let target = match item {
+            Some((soid, content)) => {
+                let Some((arr, wobj, _)) = crate::content::art_for_content(content, class) else {
+                    continue;
+                };
+                (soid, content, wobj, arr)
+            }
+            None => (0, 0xFFFF, 0, 0xFFFF),
+        };
+        if read_peer_weapon(obj, idx) != Some(target) {
+            if write_peer_weapon(obj, idx, target.0, target.1, target.2, target.3) {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Sync the stored `f0t1-*` peer view's weapon slots (`6, 7, 8`) with the profile's currently
+/// equipped weapons (`EQUIPPED[6..=8]`) so in-world weapon switching (Triangle) creates the newly
+/// granted/equipped weapon without waiting for a reload. Returns `(key, encoded_0x808017FD)` for
+/// any `f0t1` card that changed.
+pub fn sync_peer_weapons() -> Vec<(u64, Vec<u8>)> {
+    let Some(m) = current_store() else { return Vec::new() };
+    let (profile_obj, cards, class) = {
+        let Ok(s) = m.lock() else { return Vec::new() };
+        let Some(p) = s.chr().profile_object.clone() else { return Vec::new() };
+        let cards: Vec<(String, Vec<u8>)> = s
+            .chr()
+            .roster
+            .iter()
+            .filter(|c| c.name.starts_with("f0t1-"))
+            .map(|c| (c.name.clone(), c.payload.clone()))
+            .collect();
+        let class = std::env::var("D1_CHARACTER_CLASS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .filter(|&c| c < 3)
+            .unwrap_or(0);
+        (p, cards, class)
+    };
+    if cards.is_empty() {
+        return Vec::new();
+    }
+    let oracle = crate::vendor::oracle_path();
+    let mut updated = Vec::new();
+    let mut pushes = Vec::new();
+    for (name, payload) in cards {
+        let Some(key) = name
+            .strip_prefix("f0t1-")
+            .and_then(|s| s.strip_suffix(".bin"))
+            .and_then(|s| u64::from_str_radix(s, 16).ok())
+        else {
+            continue;
+        };
+        let Ok(mut obj) = crate::vendor::decode_object(&oracle, PEER_VIEW_TAG, &payload, "peer-weapons") else {
+            continue;
+        };
+        if !sync_peer_weapons_in_obj(&mut obj, &profile_obj, class) {
+            continue;
+        }
+        match crate::vendor::encode(&oracle, PEER_VIEW_TAG, &obj, &crate::vendor::unique_name("peer-weapons")) {
+            Ok((encoded, _)) => {
+                tracing::warn!("      ⭐⭐ PEER WEAPONS: {name} updated from equipped profile weapons");
+                updated.push((name, encoded.clone()));
+                pushes.push((key, encoded));
+            }
+            Err(e) => tracing::warn!("      ⛔ peer weapons: {name} re-encode failed ({e:#})"),
+        }
+    }
+    if !updated.is_empty() {
+        if let Ok(mut s) = m.lock() {
+            s.put_cards(updated);
+            let _ = s.save("peer view weapons synced");
+        }
+    }
+    pushes
 }
 
 /// A card read back: its emblem as `(instance, content)` (a roster card has no instance: 0).
@@ -3925,13 +4308,24 @@ fn gear_light(profile: &[u8], element: impl Fn(u64) -> Option<Vec<u8>>) -> Optio
 /// The item element tag (`0x80801732`), for the native codec.
 const ITEM_ELEMENT_TAG: u32 = 0x8080_1732;
 
-/// Write `level` into a decoded peer view (u32 at +0x30, f32 at +0x38), and `light` at
-/// [`PEER_LIGHT_AT`], so a peer card re-encoded for a push carries the store character's own values
-/// even before [`cards_following_level`] ran.
+/// Effective combat rating (peer `+0x38` f32): max(level, Light curve equivalent where
+/// 200 -> 40.0, 300 -> 50.0, 385 -> 58.5, 400 -> 60.0). Required by the Director's activity
+/// difficulty check (`0x267090`, notes/ps4-56578-content-gates-2026-11-07.md).
+fn effective_rating(level: u32, light: Option<u32>) -> f32 {
+    let base = level as f32;
+    match light {
+        Some(l) if l > 200 => base.max(20.0 + (l as f32) / 10.0),
+        _ => base,
+    }
+}
+
+/// Write `level` into a decoded peer view (u32 at +0x30, effective rating f32 at +0x38), and
+/// `light` at [`PEER_LIGHT_AT`], so a peer card re-encoded for a push carries the store
+/// character's own values even before [`cards_following_level`] ran.
 fn write_peer_level(obj: &mut [u8], level: Option<u32>, light: Option<u32>) {
     if let (Some(l), Some(w)) = (level, obj.get_mut(0x30..0x3C)) {
         w[..4].copy_from_slice(&l.to_le_bytes());
-        w[8..12].copy_from_slice(&(l as f32).to_le_bytes());
+        w[8..12].copy_from_slice(&effective_rating(l, light).to_le_bytes());
     }
     if let (Some(l), Some(w)) = (light, obj.get_mut(PEER_LIGHT_AT..PEER_LIGHT_AT + 4)) {
         w.copy_from_slice(&l.to_le_bytes());
@@ -3978,7 +4372,7 @@ fn card_with_level(oracle: &str, name: &str, payload: &[u8], level: u32, light: 
     let before = obj.clone();
     obj[at..at + 4].copy_from_slice(&level.to_le_bytes());
     if let Some(f) = float_at {
-        obj[f..f + 4].copy_from_slice(&(level as f32).to_le_bytes());
+        obj[f..f + 4].copy_from_slice(&effective_rating(level, light).to_le_bytes());
     }
     if let Some(l) = light {
         obj[light_at..light_at + 4].copy_from_slice(&l.to_le_bytes());
@@ -4225,7 +4619,7 @@ fn own_peer_card(soid: u64, cards: &[(String, Vec<u8>)]) -> Option<&(String, Vec
 /// and, with `level`, carries that level (u32 at +0x68, f32 at +0x70: the peer's +0x30/+0x38 re-laid,
 /// the fields [`set_card_level`] writes). None, with a warning naming why, when there is no such card
 /// or a step fails.
-fn select_card_from_cards(oracle: &str, soid: u64, cards: &[(String, Vec<u8>)], level: Option<u32>) -> Option<Vec<u8>> {
+fn select_card_from_cards(oracle: &str, soid: u64, cards: &[(String, Vec<u8>)], level: Option<u32>, light: Option<u32>) -> Option<Vec<u8>> {
     let Some((name, payload)) = own_peer_card(soid, cards) else {
         let n = cards.iter().filter(|(n, _)| n.starts_with("f0t1-")).count();
         tracing::warn!("      ⛔ character select: no peer card for {soid:#x} ({n} f0t1 card(s), none named for it); the 3/1 card stays as it was");
@@ -4243,7 +4637,7 @@ fn select_card_from_cards(oracle: &str, soid: u64, cards: &[(String, Vec<u8>)], 
         card[..8].copy_from_slice(&soid.to_le_bytes());
         if let Some(l) = level {
             card[0x68..0x6C].copy_from_slice(&l.to_le_bytes());
-            card[0x70..0x74].copy_from_slice(&(l as f32).to_le_bytes());
+            card[0x70..0x74].copy_from_slice(&effective_rating(l, light).to_le_bytes());
         }
         Ok(crate::vendor::encode(oracle, SELECT_CARD_TAG, &card, &crate::vendor::unique_name("select-card"))?.0)
     };
@@ -4273,8 +4667,9 @@ pub fn select_card_from_roster(serving: u64) -> Option<Vec<u8>> {
     }
     let level = view(|s| s.chr().summary.as_ref().map(|m| m.level)
         .or_else(|| s.curves.by_name(progression::CHARACTER_LEVEL).map(|c| c.level(0)))).flatten();
+    let light = view(store_gear_light).flatten();
     let cards = roster_cards_as_stored()?;
-    select_card_from_cards(&crate::vendor::oracle_path(), soid, &cards, level)
+    select_card_from_cards(&crate::vendor::oracle_path(), soid, &cards, level, light)
 }
 
 /// Decode `payload` with the client's codec off the caller's task, then adopt it.
@@ -4790,7 +5185,19 @@ fn run_command_inner(cmd: Command) -> anyhow::Result<String> {
                 if shown == Some((index, false)) {
                     return Ok(format!("activity {index} ({hash:#010x}): the profile already shows it started"));
                 }
-                run_command(Command::Activity(index)).map(|w| format!("activity {index} ({hash:#010x}) served at the join: {w}"))
+                let res = run_command(Command::Activity(index)).map(|w| format!("activity {index} ({hash:#010x}) served at the join: {w}"));
+                if res.is_ok() {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(6));
+                        crate::players::run_as(who, || {
+                            match rebuild_equipped_perks_and_queue_push() {
+                                Ok(what) => tracing::warn!("      ⭐⭐ JOIN PERKS PUSH: {what}"),
+                                Err(e) => tracing::warn!("      ⛔ join perks push skipped: {e:#}"),
+                            }
+                        });
+                    });
+                }
+                res
             });
         }
         Command::Ended(target, hash) => {
@@ -7585,5 +7992,43 @@ content_index	stats
     fn activity_dash_clears_the_current_activity() {
         assert_eq!(parse_command("activity -").unwrap(), Command::ClearActivity);
         assert_eq!(parse_command("activity 164").unwrap(), Command::Activity(164));
+    }
+
+    #[test]
+    fn peer_view_weapons_sync_from_equipped_profile_weapons() {
+        let Some(eboot) = std::env::var_os("D1_EBOOT") else {
+            eprintln!("SKIP: set D1_EBOOT to the owned 56578 executable");
+            return;
+        };
+        assert!(std::path::Path::new(&eboot).is_file());
+        let mut profile = vec![0u8; layout::OBJECT_BYTES];
+        for slot in 0..PROFILE_SLOT_COUNT {
+            let e = crate::vendor::PROFILE_SLOTS + 32 * slot as usize;
+            profile[e..e + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        }
+        // Equip Khvostov (3598) in slot 6 and Preacher Mk. 20 (3605) in slot 7.
+        let put = |p: &mut [u8], slot: usize, content: u16, soid: u64| {
+            let e = crate::vendor::PROFILE_SLOTS + 32 * slot;
+            p[e..e + 2].copy_from_slice(&content.to_le_bytes());
+            p[e + 8..e + 16].copy_from_slice(&soid.to_le_bytes());
+        };
+        put(&mut profile, 93, 3598, 0xD100_0000_0000_0401);
+        profile[layout::EQUIPPED + 8 * 6..layout::EQUIPPED + 8 * 7]
+            .copy_from_slice(&0xD100_0000_0000_0401u64.to_le_bytes());
+        put(&mut profile, 103, 3605, 0xD100_0000_0000_0601);
+        profile[layout::EQUIPPED + 8 * 7..layout::EQUIPPED + 8 * 8]
+            .copy_from_slice(&0xD100_0000_0000_0601u64.to_le_bytes());
+
+        let f0_path = fixtures().join("characters/rosters-f0-tutorial/f0t1-d100000000000501.bin");
+        let f0 = std::fs::read(f0_path).unwrap();
+        let mut obj = d1_rsat::decode(0x8080_17FD, &f0).unwrap().object;
+        assert!(sync_peer_weapons_in_obj(&mut obj, &profile, 0));
+        assert_eq!(read_peer_weapon(&obj, 6), Some((0xD100_0000_0000_0401, 3598, 19, 2364)));
+        assert_eq!(read_peer_weapon(&obj, 7), Some((0xD100_0000_0000_0601, 3605, 10, 2371)));
+        assert_eq!(read_peer_weapon(&obj, 8), Some((0, 0xFFFF, 0, 0xFFFF)));
+        assert!(!sync_peer_weapons_in_obj(&mut obj, &profile, 0), "idempotent once synced");
+        let re = d1_rsat::encode(0x8080_17FD, &obj).unwrap().payload;
+        let back = d1_rsat::decode(0x8080_17FD, &re).unwrap().object;
+        assert_eq!(read_peer_weapon(&back, 7), Some((0xD100_0000_0000_0601, 3605, 10, 2371)));
     }
 }

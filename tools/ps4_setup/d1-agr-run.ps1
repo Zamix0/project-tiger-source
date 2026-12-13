@@ -73,7 +73,7 @@ $hostExe = if ($serverBin) { Join-Path (Get-Item -LiteralPath $serverBin).FullNa
 # The Breach props (lights, barrier, rifle) are created by the client only while it holds their
 # authority block: every block assigned to machine 3 (the client's machine in bubble 3), not yet
 # applied, so the client acknowledges it and keeps it (notes 26 Oct).
-$x = "D1_AH_MISSION_STEPS=$Steps,D1_AH_SENSOR_AUTHORITY=3,1,0"
+$x = "D1_AH_MISSION_STEPS=$Steps,D1_AH_SENSOR_AUTHORITY=3,1,0,D1_ITEM_GRIDS_ON_SERVE=1"
 # The live control file: d1-agr-replay.py opens the garage door through it (`clients GROUP PATH`).
 # Run 18 was launched without it, and its replay stopped at the garage with the list unconsumed.
 if ($Extra -notmatch 'D1_AH_CONTROL_FILE=') {

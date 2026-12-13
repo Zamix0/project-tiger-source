@@ -31,6 +31,7 @@ pub mod error;
 mod quant;
 pub mod schema;
 pub mod sensor;
+pub mod sensor_sense;
 
 use std::sync::OnceLock;
 
