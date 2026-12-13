@@ -152,9 +152,10 @@ pub fn change_step(s: &mut Snapshot, item: u64, node: i8) -> Result<String, Refu
     if e[at] > 0 {
         return Err(Refusal::new(Status::NotAvailable, format!("node {} is already selected", n.index)));
     }
+    let xp = u32::from_le_bytes(e[el::XP..el::XP + 4].try_into().unwrap_or([0; 4]));
     let byte = if let Some(b) = kept.remove(&n.index.to_string()).and_then(|v| v.as_u64()) {
         b
-    } else if grid_state(&e, t.grid).level().unwrap_or(0) >= n.grid_level {
+    } else if xp > 0 && grid_state(&e, t.grid).level().unwrap_or(0) >= n.grid_level {
         1
     } else {
         return Err(Refusal::new(Status::NotAvailable, format!("node {} was never activated (801 first)", n.index)));
@@ -247,8 +248,15 @@ mod tests {
         activate(&mut s, 0x401, a as i8).unwrap();
         // b is exclusive with the active a: the client would not send an 801 for it, nor do we take one.
         assert!(activate(&mut s, 0x401, b as i8).is_err());
-        // b was never active, so it cannot be selected yet.
+        // When the item lacks XP for b and b was never previously activated, 802 refuses it.
+        let saved_xp = s.elements[&0x401][el::XP..el::XP + 4].to_vec();
+        if let Some(el) = s.elements.get_mut(&0x401) {
+            el[el::XP..el::XP + 4].fill(0);
+        }
         assert_eq!(change_step(&mut s, 0x401, b as i8).unwrap_err().status, Status::NotAvailable);
+        if let Some(el) = s.elements.get_mut(&0x401) {
+            el[el::XP..el::XP + 4].copy_from_slice(&saved_xp);
+        }
         // Switch a off by selecting it again: refused (it is selected).
         assert!(change_step(&mut s, 0x401, a as i8).is_err());
         // Simulate b unlocked earlier and switched off (the attribute 802 keeps), then switch to it.

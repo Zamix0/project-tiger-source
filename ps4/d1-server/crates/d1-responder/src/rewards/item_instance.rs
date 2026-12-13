@@ -231,8 +231,9 @@ pub fn fill_absent_grid(element: &mut [u8], index: &dyn ClientIndex) -> Result<O
         stats: Vec::new(),
     };
     let (mut e, mut open) = write_element(element, &inst, index)?;
-    // The level and stats belong to the served item, not to this fill.
+    // The level, step roll bytes, and stats belong to the served item, not to this fill.
     e[0x18..0x1C].copy_from_slice(&level18);
+    e[STEPS..STEPS + STEP_COUNT].copy_from_slice(&element[STEPS..STEPS + STEP_COUNT]);
     if def.progression == 0 {
         e[0x44..0x46].copy_from_slice(&NONE16.to_le_bytes());
         open.retain(|f| *f != "progression ordinal (+0x44)");

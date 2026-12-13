@@ -6639,9 +6639,9 @@ mod tests {
         let two = vec![card("f0t1-0000000000000501.bin"), card("f0t1-0000000000000502.bin")];
         assert!(own_peer_card(0x101, &two).is_none(), "several, none named for it");
         assert_eq!(own_peer_card(0x502, &two).unwrap().0, "f0t1-0000000000000502.bin", "the one named for it");
-        assert!(select_card_from_cards("unused", 0x501, &[], None).is_none());
+        assert!(select_card_from_cards("unused", 0x501, &[], None, None).is_none());
         let junk = vec![card("f0t1-0000000000000501.bin")];
-        assert!(select_card_from_cards("unused", 0x501, &junk, None).is_none(), "an undecodable card");
+        assert!(select_card_from_cards("unused", 0x501, &junk, None, None).is_none(), "an undecodable card");
     }
 
     /// The fixture's f0t1 card becomes a 3/1 card whose decoded class/race/gender are the peer's.
@@ -6662,7 +6662,7 @@ mod tests {
         // of the game: every value below is compared with what the same card decodes to.
         assert_eq!(soid, 0xD100_0000_0000_0501);
         let cards = vec![(name.to_string(), f0)];
-        let payload = select_card_from_cards("unused: native codec", soid, &cards, None).expect("derived");
+        let payload = select_card_from_cards("unused: native codec", soid, &cards, None, None).expect("derived");
         let card = decode(SELECT_CARD_TAG, &payload);
         assert_eq!(card.len(), SELECT_CARD_STRUCT);
         assert_eq!([card[8], card[9], card[0xA]], [peer[8], peer[9], peer[0xA]], "race, gender, class");
@@ -6674,7 +6674,7 @@ mod tests {
         // its own SOID, with the store's level written where the level moved to (+0x68 u32, +0x70 f32);
         // identity and emblem slot unchanged.
         const STORE_CHARACTER: u64 = 0xD100_0000_0000_0101;
-        let payload = select_card_from_cards("unused: native codec", STORE_CHARACTER, &cards, Some(1)).expect("derived");
+        let payload = select_card_from_cards("unused: native codec", STORE_CHARACTER, &cards, Some(1), None).expect("derived");
         let own = decode(SELECT_CARD_TAG, &payload);
         assert_eq!(u64::from_le_bytes(own[..8].try_into().unwrap()), STORE_CHARACTER);
         assert_eq!(own[8..0x30], card[8..0x30]);
