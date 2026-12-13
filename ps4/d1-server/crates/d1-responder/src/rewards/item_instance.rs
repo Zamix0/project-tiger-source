@@ -14,8 +14,8 @@
 //! | `+0x38` u32 | progression points (XP) | the grid's XP |
 //! | `+0x44` u16 | progression ordinal, `0xFFFF` none | [`ClientIndex::progression_ordinal`] |
 //! | `+0x58` u16 | talent grid index, `0xFFFF` none | [`ClientIndex::grid_index`] |
-//! | `+0x5A` 36 B | node states | [`write_element`]: NOT WRITTEN. [`fill_absent_grid`]: 1 for each active node (encoding below) |
-//! | `+0x7E` 8 B | step selection | NOT WRITTEN (a random node's step is open; `item.node_state`) |
+//! | `+0x5A` 36 B | node states | [`write_element`] & [`fill_absent_grid`]: [`GridState::nodes`] (0 = inactive; fixed = step + 1; random active = 1) |
+//! | `+0x7E` 8 B | step selection | [`write_element`]: [`GridState::nodes`] (random multi-step nodes in node order) |
 //! | `+0x98` 8 x u32 | stat values, by the definition's stat-list position | [`ClientIndex::stat_position`] |
 //!
 //! Node-state bytes (`+0x5A`) are the encoding `investment/talents.rs` reads from the client's own
@@ -99,7 +99,7 @@ impl ClientIndex for ExportedIndex {
 
 pub const ELEMENT_BYTES: usize = 0xB8;
 const NONE16: u16 = 0xFFFF;
-use crate::investment::snapshot::element::{NODE_STATES, NODE_STATE_COUNT};
+use crate::investment::snapshot::element::{NODE_STATES, NODE_STATE_COUNT, STEPS, STEP_COUNT};
 const ELEMENT_TAG: u32 = 0x8080_1732;
 
 /// Write `inst` into a copy of `template` (a decoded `0x80801732` element). Returns the element
@@ -117,7 +117,10 @@ pub fn write_element(template: &[u8], inst: &ItemInstance, index: &dyn ClientInd
     e[0x00..0x08].copy_from_slice(&inst.id.to_le_bytes());
     e[0x24..0x26].copy_from_slice(&content.to_le_bytes());
     match index.level_for_primary(inst.item_hash, inst.primary) {
-        Some(level) => e[0x18..0x1C].copy_from_slice(&level.to_le_bytes()),
+        Some(level) => {
+            e[0x18..0x1C].copy_from_slice(&level.to_le_bytes());
+            e[0x20..0x22].copy_from_slice(&0i16.to_le_bytes());
+        }
         None if inst.primary > 0 => open.push("level (+0x18)"),
         None => {}
     }
@@ -140,8 +143,42 @@ pub fn write_element(template: &[u8], inst: &ItemInstance, index: &dyn ClientInd
         Some(gi) => e[0x58..0x5A].copy_from_slice(&gi.to_le_bytes()),
         None => open.push("talent grid index (+0x58)"),
     }
-    if inst.grid.is_some() {
-        open.push("node states (+0x5A, +0x7E)");
+    // Clear template node states and step selections so bytes from another item never leak;
+    // then encode this instance's grid in the exact layout `investment::talents::grid_state` reads.
+    e[NODE_STATES..NODE_STATES + NODE_STATE_COUNT].fill(0);
+    e[STEPS..STEPS + STEP_COUNT].fill(0);
+    if let Some(g) = &inst.grid {
+        match tables().grids.get(&g.grid) {
+            Some(gd) => {
+                let mut random = 0usize;
+                let mut overflow = false;
+                for (pos, n) in gd.nodes.iter().enumerate() {
+                    let ns = g.nodes.get(pos).copied().unwrap_or_default();
+                    let idx = usize::from(n.index);
+                    if n.is_random && n.steps > 1 {
+                        e[STEPS + random % STEP_COUNT] = ns.step as u8;
+                        random += 1;
+                    }
+                    if idx >= NODE_STATE_COUNT {
+                        if ns.active {
+                            overflow = true;
+                        }
+                        continue;
+                    }
+                    if ns.active {
+                        e[NODE_STATES + idx] = if n.is_random {
+                            1
+                        } else {
+                            (ns.step as u8).saturating_add(1)
+                        };
+                    }
+                }
+                if overflow {
+                    open.push("node states (+0x5A, +0x7E)");
+                }
+            }
+            None => open.push("node states (+0x5A, +0x7E)"),
+        }
     }
     for (stat, value) in &inst.stats {
         match index.stat_position(inst.item_hash, *stat).filter(|p| *p < 8) {
@@ -194,8 +231,9 @@ pub fn fill_absent_grid(element: &mut [u8], index: &dyn ClientIndex) -> Result<O
         stats: Vec::new(),
     };
     let (mut e, mut open) = write_element(element, &inst, index)?;
-    // The level and stats belong to the served item, not to this fill.
+    // The level, step roll bytes, and stats belong to the served item, not to this fill.
     e[0x18..0x1C].copy_from_slice(&level18);
+    e[STEPS..STEPS + STEP_COUNT].copy_from_slice(&element[STEPS..STEPS + STEP_COUNT]);
     if def.progression == 0 {
         e[0x44..0x46].copy_from_slice(&NONE16.to_le_bytes());
         open.retain(|f| *f != "progression ordinal (+0x44)");
@@ -416,13 +454,38 @@ mod tests {
         assert_eq!(u32::from_le_bytes(e[0x38..0x3C].try_into().unwrap()), inst.grid.as_ref().unwrap().xp);
         assert_eq!(u16::from_le_bytes([e[0x44], e[0x45]]), 12);
         assert_eq!(u16::from_le_bytes([e[0x58], e[0x59]]), 345);
-        assert!(e[0x5A..0x86].iter().all(|b| *b == 0xAA), "node state must stay as the template has it");
-        assert_eq!(open, vec!["node states (+0x5A, +0x7E)"]);
+        let gd = &tables().grids[&inst.grid.as_ref().unwrap().grid];
+        assert_eq!(crate::investment::talents::grid_state(&e, gd), *inst.grid.as_ref().unwrap(),
+            "written node states and step bytes must round-trip through investment::talents::grid_state");
+        assert!(open.is_empty(), "all Known fields including node states should be written: {open:?}");
 
         let (e, open) = write_element(&template, &inst, &Unknown).unwrap();
         assert_eq!(&e[0x18..0x1C], &[0xAA; 4]);
         assert!(open.contains(&"level (+0x18)") && open.contains(&"talent grid index (+0x58)"));
         assert!(write_element(&template[1..], &inst, &Known).is_err());
+    }
+
+    #[test]
+    fn responder_index_writes_preacher_grid_and_auto_unlock_nodes() {
+        let index = crate::rewards::remote::ResponderIndex { glimmer: None };
+        let inst = ItemInstance::roll(0xD100_0000_0000_0601, 0xC941_04A0, 5, &mut Rng::new(1)).unwrap();
+        let (e, open) = write_element(&vec![0xAA; ELEMENT_BYTES], &inst, &index).unwrap();
+        assert_eq!(u16::from_le_bytes([e[0x58], e[0x59]]), 286, "Preacher Mk. 20 talent grid ordinal");
+        assert!(!open.contains(&"talent grid index (+0x58)"));
+        assert!(!open.contains(&"node states (+0x5A, +0x7E)"));
+        let g = inst.grid.as_ref().unwrap();
+        let gd = &tables().grids[&g.grid];
+        assert_eq!(crate::investment::talents::grid_state(&e, gd), *g);
+        if let Some(eboot) = std::env::var_os("D1_EBOOT") {
+            assert!(std::path::Path::new(&eboot).is_file());
+            let mut clean = vec![0u8; ELEMENT_BYTES];
+            clean[0x44..0x46].copy_from_slice(&NONE16.to_le_bytes());
+            let (e2, _) = write_element(&clean, &inst, &index).unwrap();
+            let enc = d1_rsat::encode(0x8080_1732, &e2).unwrap();
+            let dec = d1_rsat::decode(0x8080_1732, &enc.payload).unwrap();
+            assert_eq!(u16::from_le_bytes([dec.object[0x58], dec.object[0x59]]), 286);
+            assert_eq!(crate::investment::talents::grid_state(&dec.object, gd), *g);
+        }
     }
 
     /// An item whose definition has an indexed grid with at least one `autoUnlocks` node at XP 0.

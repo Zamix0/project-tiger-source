@@ -341,11 +341,28 @@ impl ClientIndex for ResponderIndex {
     fn progression_ordinal(&self, progression: u32) -> Option<u16> {
         crate::content::progression_index(progression)
     }
-    fn grid_index(&self, _: u32) -> Option<u16> {
-        None
+    fn grid_index(&self, grid: u32) -> Option<u16> {
+        crate::content::grid_index(grid)
     }
-    fn level_for_primary(&self, _: u32, _: u32) -> Option<i32> {
-        None
+    fn level_for_primary(&self, item_hash: u32, primary: u32) -> Option<i32> {
+        if primary == 0 {
+            return None;
+        }
+        let stat_hash = super::tables::tables()
+            .items
+            .get(&item_hash)
+            .map(|d| d.primary_stat)
+            .unwrap_or(0);
+        let curve = crate::content::stat_curves()
+            .iter()
+            .find(|c| c.hash == stat_hash)
+            .or_else(|| crate::content::stat_curves().first())?;
+        (0..=60i32).min_by_key(|&lvl| {
+            curve
+                .primary(lvl, 0)
+                .map(|v| v.abs_diff(primary))
+                .unwrap_or(u32::MAX)
+        })
     }
     fn stat_position(&self, _: u32, _: u32) -> Option<usize> {
         None
@@ -611,7 +628,7 @@ pub fn execute_with(store: &mut dyn PlayerStore, cmd: &GrantCommand, index: &dyn
         a.element_template = template.map(<[u8]>::to_vec);
         restore_overlay(&mut a, own, &kept);
         a.deliver_kept_stacks();
-        let g = match &cmd.item {
+        let mut g = match &cmd.item {
             Some(NamedItem::Hash(h)) => super::loot::grant_item(&mut a, own, *h, cmd.seed)?,
             Some(NamedItem::List(items)) => place_items(&mut a, own, items, cmd.outcome == GrantOutcome::Completed, cmd.seed),
             Some(NamedItem::TutorialSpecial) => {
@@ -621,6 +638,37 @@ pub fn execute_with(store: &mut dyn PlayerStore, cmd: &GrantCommand, index: &dyn
             }
             None => super::grant_activity_rewards(&mut a, own, cmd.activity_hash, &outcome)?,
         };
+        // A Guardian Rises (0x6e0dae89; activities.tsv carries only generic 1315532320:1) awards
+        // Arcadia Class Jumpship (hash 2390487995 / 0x8e7bf3bb, items.tsv:3569, bucket 284967655)
+        // once per character on completion. Deduplicate against both decoded/wire store elements
+        // (resolved via content::item_index) and in-flight overlay instances.
+        const ARCADIA_CLASS_JUMPSHIP: u32 = 2390487995;
+        if cmd.item.is_none() && cmd.activity_hash == 0x6e0dae89 && outcome.completed {
+            let ship_ci = crate::content::item_index(ARCADIA_CLASS_JUMPSHIP);
+            let element_ci = |wire: &[u8]| -> Option<u16> {
+                if wire.len() == super::item_instance::ELEMENT_BYTES {
+                    Some(u16::from_le_bytes([wire[0x24], wire[0x25]]))
+                } else {
+                    let dec = d1_rsat::decode(0x8080_1732, wire).ok()?.object;
+                    (dec.len() >= 0x26).then(|| u16::from_le_bytes([dec[0x24], dec[0x25]]))
+                }
+            };
+            let has_ship = ship_ci.is_some_and(|ci| {
+                a.store.items().iter().any(|it| element_ci(&it.element) == Some(ci))
+            }) || a
+                .overlay
+                .instances
+                .values()
+                .any(|inst| inst.item_hash == ARCADIA_CLASS_JUMPSHIP);
+            if !has_ship {
+                if let Ok(ship) =
+                    super::loot::grant_item(&mut a, own, ARCADIA_CLASS_JUMPSHIP, cmd.seed)
+                {
+                    g.items.extend(ship.items);
+                    g.rules.extend(ship.rules);
+                }
+            }
+        }
         a.finish(&format!("rewards: {line}"))?;
         (g, a.notes.clone(), overlay_attributes(&a, own), a.delivered.clone())
     };
@@ -1173,5 +1221,96 @@ mod tests {
         let counters = s.character_attribute(ATTR_COUNTERS).and_then(Value::as_array).cloned().unwrap();
         let used = counters.iter().find(|r| r[1].as_str().is_some_and(|k| k.ends_with(".bonus"))).and_then(|r| r[4].as_u64());
         assert_eq!(used, Some(u64::from(limit)), "the counter stops at the limit and is kept");
+    }
+
+    #[test]
+    fn mission1_completion_grants_arcadia_ship_once_across_repeat_and_existing_save() {
+        const ARCADIA: u32 = 2390487995;
+        let ship_ci = crate::content::item_index(ARCADIA).expect("Arcadia Class Jumpship content index");
+        let tpl = fixture("vendor-item-template.obj");
+
+        // 1. Fresh character: incomplete grants nothing; first completion grants exactly one ship;
+        //    repeat completion grants zero additional ships.
+        let mut s = lab_store_with_profile();
+        let me = s.identity().character;
+        let index = ResponderIndex::from_slots(&s.record.account.slots);
+        let cmd = |outcome| GrantCommand {
+            target: GrantTarget::Key(me),
+            activity_hash: 0x6e0dae89,
+            outcome,
+            page: None,
+            engrams: false,
+            seed: Some(11),
+            source: Some("mission:a-guardian-rises".into()),
+            reputation: Vec::new(),
+            item: None,
+        };
+        let inc = execute_with(&mut s, &cmd(GrantOutcome::Incomplete), &index, 0, false, Some(&tpl)).unwrap();
+        assert_eq!(inc.items, 0, "incomplete Mission 1 must not grant Arcadia");
+        assert!(inc.delivered.is_empty());
+
+        let first = execute_with(&mut s, &cmd(GrantOutcome::Completed), &index, 0, false, Some(&tpl)).unwrap();
+        assert_eq!(first.items, 1, "first Mission 1 completion grants Arcadia once");
+        assert_eq!(first.delivered.len(), 1, "Arcadia delivered into Ships bucket");
+        assert!(s.chr().profile_stale);
+
+        let repeat = execute_with(&mut s, &cmd(GrantOutcome::Completed), &index, 0, false, Some(&tpl)).unwrap();
+        assert_eq!(repeat.items, 0, "repeat Mission 1 completion must not grant a duplicate Arcadia");
+        assert!(repeat.delivered.is_empty());
+
+        // 2. Existing save that already owns Arcadia (decoded 184B element): 0 duplicate grants.
+        let mut s_raw = lab_store_with_profile();
+        let mut ship_el = tpl.clone();
+        ship_el[0..8].copy_from_slice(&0xD100_0000_0000_0777u64.to_le_bytes());
+        ship_el[0x24..0x26].copy_from_slice(&ship_ci.to_le_bytes());
+        s_raw.chr_mut().items.push(crate::player_store::Item {
+            soid: 0xD100_0000_0000_0777,
+            element: ship_el.clone(),
+            attributes: Default::default(),
+        });
+        let again_raw = execute_with(&mut s_raw, &cmd(GrantOutcome::Completed), &index, 0, false, Some(&tpl)).unwrap();
+        assert_eq!(again_raw.items, 0, "existing save with decoded Arcadia must not get a second ship");
+
+        // 3. Existing save with wire-encoded RSAT element (when D1_EBOOT is available): 0 duplicate grants.
+        if std::env::var_os("D1_EBOOT").is_some_and(|p| std::path::Path::new(&p).is_file()) {
+            let mut clean = vec![0u8; crate::rewards::item_instance::ELEMENT_BYTES];
+            clean[0..8].copy_from_slice(&0xD100_0000_0000_0778u64.to_le_bytes());
+            clean[0x24..0x26].copy_from_slice(&ship_ci.to_le_bytes());
+            clean[0x44..0x46].copy_from_slice(&0xFFFFu16.to_le_bytes());
+            clean[0x58..0x5A].copy_from_slice(&0xFFFFu16.to_le_bytes());
+            let wire = d1_rsat::encode(0x8080_1732, &clean).unwrap().payload;
+            let mut s_wire = lab_store_with_profile();
+            s_wire.chr_mut().items.push(crate::player_store::Item {
+                soid: 0xD100_0000_0000_0778,
+                element: wire,
+                attributes: Default::default(),
+            });
+            let again_wire = execute_with(&mut s_wire, &cmd(GrantOutcome::Completed), &index, 0, false, Some(&tpl)).unwrap();
+            assert_eq!(again_wire.items, 0, "existing save with wire-encoded Arcadia must not get a second ship");
+        }
+    }
+
+    #[test]
+    fn responder_index_inverts_primary_stat_curve_and_clears_curve_offset() {
+        use crate::rewards::item_instance::{write_element, ClientIndex, ItemInstance, ELEMENT_BYTES};
+        let index = ResponderIndex { glimmer: None };
+        let weapon = 0xC941_04A0;
+        assert_eq!(index.level_for_primary(weapon, 0), None);
+        assert_eq!(index.level_for_primary(weapon, 200), Some(40));
+        assert_eq!(index.level_for_primary(weapon, 400), Some(60));
+        let mut tpl = vec![0u8; ELEMENT_BYTES];
+        tpl[0x20..0x22].copy_from_slice(&70i16.to_le_bytes());
+        let inst = ItemInstance {
+            id: 0xD100_0000_0000_0801,
+            item_hash: weapon,
+            primary: 400,
+            quantity: 1,
+            grid: None,
+            stats: Vec::new(),
+        };
+        let (e, open) = write_element(&tpl, &inst, &index).unwrap();
+        assert_eq!(i32::from_le_bytes(e[0x18..0x1C].try_into().unwrap()), 60);
+        assert_eq!(i16::from_le_bytes(e[0x20..0x22].try_into().unwrap()), 0, "curve offset cleared");
+        assert!(!open.contains(&"level (+0x18)"));
     }
 }
