@@ -4912,21 +4912,19 @@ fn run_command_inner(cmd: Command) -> anyhow::Result<String> {
 fn set_card_level(level: u32) -> anyhow::Result<String> {
     let m = global().ok_or_else(|| anyhow::anyhow!("the store is off"))?;
     let oracle = crate::vendor::oracle_path();
-    let (peer_at, peer, key, (character, stored)) = {
+    let (peer_at, peer, key, (character, stored), light) = {
         let s = m.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
         let peer_at = s.chr().roster.iter().position(|c| c.name.starts_with("f0t1-"))
             .ok_or_else(|| anyhow::anyhow!("no stored peer card"))?;
         let card = &s.chr().roster[peer_at];
         let key = card.name.trim_end_matches(".bin").rsplit('-').next()
             .and_then(|k| u64::from_str_radix(k, 16).ok()).ok_or_else(|| anyhow::anyhow!("peer card has no key"))?;
-        (peer_at, card.payload.clone(), key, character_or_derived(&s, &oracle)?)
+        (peer_at, card.payload.clone(), key, character_or_derived(&s, &oracle)?, store_gear_light(&s))
     };
     let mut peer_obj = decoded(&oracle, PEER_TAG, &peer)?;
     let mut char_obj = decoded(&oracle, CARD_TAG, &character)?;
-    for (o, at) in [(&mut peer_obj, 0x30usize), (&mut char_obj, 0x68usize)] {
-        o[at..at + 4].copy_from_slice(&level.to_le_bytes());
-        o[at + 8..at + 12].copy_from_slice(&(level as f32).to_le_bytes());
-    }
+    write_peer_level(&mut peer_obj, Some(level), light);
+    write_card_level(&mut char_obj, Some(level), light);
     let (peer, _) = crate::vendor::encode(&oracle, PEER_TAG, &peer_obj, &crate::vendor::unique_name("level"))?;
     let (character, _) = crate::vendor::encode(&oracle, CARD_TAG, &char_obj, &crate::vendor::unique_name("level"))?;
     remember_decoded(PEER_TAG, &peer, &peer_obj);
@@ -7619,5 +7617,64 @@ content_index	stats
         write_card_level(&mut card, Some(40), Some(260));
         assert_eq!(u32::from_le_bytes(card[0x68..0x6C].try_into().unwrap()), 40);
         assert!((f32::from_le_bytes(card[0x70..0x74].try_into().unwrap()) - 46.0).abs() < 1e-4);
+
+        // With D1_LIGHT_FROM_GEAR unset, store_gear_light returns None so cards keep plain level.
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var_os("D1_LIGHT_FROM_GEAR");
+        std::env::remove_var("D1_LIGHT_FROM_GEAR");
+        let d = tempdir("light-knob-off");
+        let s = open(&d.0, &lab_sources());
+        assert_eq!(store_gear_light(&s), None);
+        let mut plain_card = vec![0u8; 0x80];
+        write_card_level(&mut plain_card, Some(40), store_gear_light(&s));
+        assert!((f32::from_le_bytes(plain_card[0x70..0x74].try_into().unwrap()) - 40.0).abs() < 1e-4);
+        match saved {
+            Some(v) => std::env::set_var("D1_LIGHT_FROM_GEAR", v),
+            None => std::env::remove_var("D1_LIGHT_FROM_GEAR"),
+        }
+    }
+
+    /// `select_card_from_cards` writes the curve-derived rating at +0x70 when Light is supplied,
+    /// and keeps the plain level when `D1_LIGHT_FROM_GEAR` is off (`store_gear_light` -> `None`).
+    #[test]
+    fn select_card_from_cards_applies_light_curve_rating_and_respects_knob() {
+        if !std::env::var_os("D1_EBOOT").is_some_and(|p| Path::new(&p).exists()) {
+            eprintln!("SKIP: set D1_EBOOT to the owned build 56578 executable (the codec's schemas)");
+            return;
+        }
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var_os("D1_LIGHT_FROM_GEAR");
+        let name = "f0t1-d100000000000501.bin";
+        let f0 = std::fs::read(fixtures().join("characters/rosters-f0-tutorial").join(name)).unwrap();
+        let decode = |tag: &str, p: &[u8]| d1_rsat::decode(u32::from_str_radix(&tag[2..], 16).unwrap(), p).expect("native decode").object;
+        let cards = vec![(name.to_string(), f0)];
+        const STORE_CHARACTER: u64 = 0xD100_0000_0000_0101;
+
+        // With Light supplied (D1_LIGHT_FROM_GEAR=1 path): +0x68 stays 40, +0x70 becomes 60.0 (400 Light) / 46.0 (260 Light).
+        let payload_400 = select_card_from_cards("unused: native codec", STORE_CHARACTER, &cards, Some(40), Some(400)).expect("derived 400");
+        let card_400 = decode(SELECT_CARD_TAG, &payload_400);
+        assert_eq!(u32::from_le_bytes(card_400[0x68..0x6C].try_into().unwrap()), 40);
+        assert!((f32::from_le_bytes(card_400[0x70..0x74].try_into().unwrap()) - 60.0).abs() < 1e-4);
+
+        let payload_260 = select_card_from_cards("unused: native codec", STORE_CHARACTER, &cards, Some(40), Some(260)).expect("derived 260");
+        let card_260 = decode(SELECT_CARD_TAG, &payload_260);
+        assert_eq!(u32::from_le_bytes(card_260[0x68..0x6C].try_into().unwrap()), 40);
+        assert!((f32::from_le_bytes(card_260[0x70..0x74].try_into().unwrap()) - 46.0).abs() < 1e-4);
+
+        // With D1_LIGHT_FROM_GEAR off: store_gear_light yields None, so +0x70 stays at plain level 40.0.
+        std::env::remove_var("D1_LIGHT_FROM_GEAR");
+        let d = tempdir("select-card-knob-off");
+        let s = open(&d.0, &lab_sources());
+        let light_off = store_gear_light(&s);
+        assert_eq!(light_off, None);
+        let payload_off = select_card_from_cards("unused: native codec", STORE_CHARACTER, &cards, Some(40), light_off).expect("derived off");
+        let card_off = decode(SELECT_CARD_TAG, &payload_off);
+        assert_eq!(u32::from_le_bytes(card_off[0x68..0x6C].try_into().unwrap()), 40);
+        assert!((f32::from_le_bytes(card_off[0x70..0x74].try_into().unwrap()) - 40.0).abs() < 1e-4);
+
+        match saved {
+            Some(v) => std::env::set_var("D1_LIGHT_FROM_GEAR", v),
+            None => std::env::remove_var("D1_LIGHT_FROM_GEAR"),
+        }
     }
 }
